@@ -635,10 +635,15 @@ def verify_confirmed_delete_targets(
             "平台章节清单自预览确认后已发生变化（" + "；".join(parts) + "），已中止删除，请重新预览并确认"
         )
 
-    # 严格返回用户确认清单内的目标（按章号倒序）
+    # 点选清单按全书位置倒序，分卷重新编号和无章号番外也能从尾部往前删。
+    # 旧的命令行章号范围仍按章号倒序。
     locked = list(confirmed_items)
-    locked.sort(key=lambda x: x["chapter_num"], reverse=True)
+    locked.sort(key=_delete_order, reverse=True)
     return locked
+
+
+def _delete_order(ch):
+    return ch.get("pos") or ch.get("chapter_num") or 0
 
 
 def match_table_row_identity(
@@ -736,10 +741,29 @@ def _chapter_coverage(items, volumes):
 
 def _require_full_inventory(items, volumes):
     # 续发要推算全书末章，比只查指定卷的删章对账更严格。
-    _, covered = _chapter_coverage(items, volumes)
-    if (not volumes or len(covered) != len(volumes)
-            or any(str(it.get("volume_id") or "").strip() not in covered for it in items)):
-        raise RuntimeError("平台分卷或章节列表不完整，无法确定末章，已停止续发。请刷新作品后重试。")
+    if not volumes:
+        raise RuntimeError(f"未取得分卷清单，只读到 {len(items)} 章，无法核实全书。")
+    ids, covered = _chapter_coverage(items, volumes)
+    if len(ids) != len(items):
+        missing = sum(not str(it.get("item_id") or "").strip() for it in items)
+        if missing:
+            raise RuntimeError(f"有 {missing} 章缺少章节 ID，无法确认章节身份。")
+        raise RuntimeError(f"读到 {len(items)} 章，只有 {len(ids)} 个不同的章节 ID。")
+    seen = set()
+    for i, volume in enumerate(volumes, 1):
+        name = volume.get("volume_name") or f"第 {i} 卷"
+        vid = str(volume.get("volume_id") or "").strip()
+        if not vid or vid in seen:
+            raise RuntimeError(f"分卷「{name}」的分卷 ID 缺失或重复。")
+        seen.add(vid)
+        if vid not in covered:
+            actual = sum(str(it.get("volume_id") or "").strip() == vid for it in items)
+            declared = volume.get("item_count")
+            if declared in (None, ""):
+                raise RuntimeError(f"分卷「{name}」读到 {actual} 章，但平台没有返回本卷总数。")
+            raise RuntimeError(f"分卷「{name}」报告 {declared} 章，实际读到 {actual} 章。")
+    if any(str(it.get("volume_id") or "").strip() not in covered for it in items):
+        raise RuntimeError("部分章节的分卷 ID 与分卷清单不符。")
 
 
 def reconcile_deleted_targets(
@@ -1002,8 +1026,11 @@ async def _find_and_delete_row_in_current_volume(
 async def delete_chapters_on_manage_page(
     page,
     book_id: str,
-    chapter_spec: str,
+    chapter_spec: str | None = None,
     *,
+    item_ids: set[str] | None = None,
+    all_chapters: bool = False,
+    expected_snapshot=None,
     volume_name: str | None = None,
     confirmed_items: list[dict] | None = None,
     confirmed_volume_id: str | None = None,
@@ -1012,7 +1039,7 @@ async def delete_chapters_on_manage_page(
     cancel_check: Callable[[], bool] | None = None,
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> dict:
-    """按章节号范围（如 '96-188'）批量删除番茄作家后台章节。
+    """按已勾选的章节 ID、全选或旧的章号范围批量删除章节。
 
     安全机制：
     - 限定分卷时必须唯一解析为 volume_id，严格按 volume_id 筛选；无法确定或有歧义直接停止；
@@ -1026,18 +1053,33 @@ async def delete_chapters_on_manage_page(
         chapter_title_num,
         fetch_chapter_items,
         goto_with_login_retry,
+        item_position,
         parse_chapter_spec,
         select_volume,
     )
 
-    intervals = parse_chapter_spec(chapter_spec)
-    if not intervals:
+    # 空选择绝不能退化成全选。目录点选从首次显示到预检、执行，始终按 ID
+    # 锁定；把点选反推成章号范围会误删另一卷同号章节，还会漏掉无章号的番外。
+    if sum((chapter_spec is not None, item_ids is not None, all_chapters)) != 1:
+        raise ValueError("请指定唯一的删章范围。")
+    by_catalog = chapter_spec is None
+    if item_ids is not None and (not item_ids or not all(item_ids)):
+        raise ValueError("请先选择要删除的章节。")
+    if by_catalog and not dry_run and (not confirmed_items or expected_snapshot is None):
+        raise ValueError("请先预览并确认待删章节。")
+    intervals = parse_chapter_spec(chapter_spec) if not by_catalog else []
+    if not by_catalog and not intervals:
         raise ValueError(f"章节号范围格式无效: {chapter_spec!r}（示例: 96-188 或 100,102,105-110）")
 
     def _in_spec(n: int) -> bool:
         return any(lo <= n <= hi for lo, hi in intervals)
 
     items, _seed, vols = await fetch_chapter_items(page, book_id)
+    snapshot = None
+    if by_catalog:
+        snapshot = schedule_snapshot(items, vols)
+        if expected_snapshot is not None and expected_snapshot != snapshot:
+            raise DeleteTargetDriftError("平台目录已变化，请重新打开「批量删章…」并核对选择。")
 
     # 严格解析唯一目标分卷 ID（若用户指定了分卷或已锁定 confirmed_volume_id）
     target_vol: dict | None = None
@@ -1045,7 +1087,8 @@ async def delete_chapters_on_manage_page(
     if confirmed_volume_id:
         target_vol = resolve_unique_volume(vols, str(confirmed_volume_id))
         target_vol_id = str(target_vol["volume_id"]).strip()
-    elif volume_name:
+    elif volume_name is not None:
+        # --all --volume "" 可能来自空的脚本变量，不能把限定卷悄悄扩大到全书。
         target_vol = resolve_unique_volume(vols, volume_name)
         target_vol_id = str(target_vol["volume_id"]).strip()
 
@@ -1058,7 +1101,10 @@ async def delete_chapters_on_manage_page(
         vname = (it.get("volume_name") or "").strip()
         if vname and vname not in seen_vols:
             seen_vols.append(vname)
-        if cnum is None or not _in_spec(cnum):
+        iid = str(it.get("item_id") or "").strip()
+        if item_ids is not None and iid not in item_ids:
+            continue
+        if not by_catalog and (cnum is None or not _in_spec(cnum)):
             continue
         if target_vol_id is not None:
             # 严格按 volume_id 筛选：缺失 volume_id 或不相等一律排除
@@ -1070,11 +1116,15 @@ async def delete_chapters_on_manage_page(
             "volume_id": vid,
             "volume_name": vname,
             "status": it.get("status"),
-            "item_id": str(it.get("item_id") or "").strip(),
+            "item_id": iid,
+            "pos": item_position(it) if by_catalog else None,
         })
 
-    # 按章号倒序排列（先删大章号，最安全；且与番茄后台默认倒序列表一致）
-    matched.sort(key=lambda x: x["chapter_num"], reverse=True)
+    if item_ids is not None and {ch["item_id"] for ch in matched} != item_ids:
+        raise DeleteTargetDriftError("选中的章节已不在当前作品或分卷中，请刷新目录后重新选择。")
+    if by_catalog and any(not ch["title"] or not ch["pos"] for ch in matched):
+        raise ValueError("待删章缺少标题或位置，无法核对目标。请刷新目录后重试。")
+    matched.sort(key=_delete_order, reverse=True)
 
     if dry_run:
         error = None
@@ -1094,6 +1144,7 @@ async def delete_chapters_on_manage_page(
                 error = f"未能核实首章删除按钮，请刷新后重试（{exc}）"
         return {
             "preflight_error": error,
+            "snapshot": snapshot,
             "total_fetched": len(items),
             "seen_volumes": seen_vols,
             "target_volume_id": target_vol_id,
@@ -1288,8 +1339,11 @@ async def run_create_volumes_session(
 
 async def run_delete_chapters_session(
     book_id: str,
-    chapter_spec: str,
+    chapter_spec: str | None = None,
     *,
+    item_ids: set[str] | None = None,
+    all_chapters: bool = False,
+    expected_snapshot=None,
     volume_name: str | None = None,
     confirmed_items: list[dict] | None = None,
     confirmed_volume_id: str | None = None,
@@ -1311,6 +1365,9 @@ async def run_delete_chapters_session(
                 page,
                 book_id,
                 chapter_spec,
+                item_ids=item_ids,
+                all_chapters=all_chapters,
+                expected_snapshot=expected_snapshot,
                 volume_name=volume_name,
                 confirmed_items=confirmed_items,
                 confirmed_volume_id=confirmed_volume_id,
@@ -1365,7 +1422,17 @@ def compute_platform_max_chapter_num(items: list[dict]) -> int:
 
 def schedule_snapshot(items, volumes):
     """比较两次实际清单，不依赖接口返回顺序或只看末章号。"""
-    _require_full_inventory(items, volumes)
+    from fanqie_upload import item_position
+
+    try:
+        _require_full_inventory(items, volumes)
+    except RuntimeError as exc:
+        raise RuntimeError(f"平台目录不完整。{exc}") from exc
+    # 每卷章数与 ID 都对得上，位置仍可能重复或断档。此时无法确定哪一章
+    # 在末尾，也就不能用它决定续排起点或批量删章的先后顺序。
+    for expected, actual in enumerate(sorted(item_position(row) for row in items), 1):
+        if actual != expected:
+            raise RuntimeError(f"全书位置不完整或重复，预期位置 {expected}，读到 {actual}。")
     fields = ("item_id", "volume_id", "index", "pos", "title", "display_status", "timer_time")
     return (tuple(sorted(tuple(str(row.get(k)) for k in fields) for row in items)),
             tuple((str(v["volume_id"]), v.get("volume_name")) for v in volumes))

@@ -7,6 +7,7 @@
 用法:
     python fanqie_upload.py login                              登录并保存会话
     python fanqie_upload.py books                              列出你的作品
+    python fanqie_upload.py chapters --book-id ID              查看作品分卷和章节
     python fanqie_upload.py upload ./chapters --book-id ID     批量上传章节(存草稿)
     python fanqie_upload.py upload ./chapters --book-id ID --publish  批量上传并发布
     python fanqie_upload.py upload ./chapters --book-id ID --schedule 2026-09-01 --per-day 3
@@ -87,6 +88,7 @@ DEFAULT_CONFIG = {
     "default_time": "08:00",       # GUI 默认发布时间（支持逗号分隔多时间）
     "browser_timeout": 15000,      # 浏览器操作超时 (ms)
     "auto_unique": True,           # GUI 自动处理重名 开关
+    "skip_existing": False,        # GUI 新建章节时核对当前作品的完整目录
     "use_ai": False,               # GUI 稿件使用了AI创作 开关
     "resched_filter_on": False,    # GUI 按章节号筛选 开关
     "resched_filter_op": "≥",      # GUI 章节号筛选运算符 (≤/≥)
@@ -118,19 +120,30 @@ LOG_FILE = SCRIPT_DIR / "fanqie_error.log"
 logger = logging.getLogger("fanqie")
 
 
+class OperationFormatter(logging.Formatter):
+    """页面异常里可能附有签名查询串。运行日志和导出的诊断都不需要它。"""
+
+    def format(self, record):
+        text = super().format(record)
+        text = re.sub(r"(https?://[^\s?#]+)[?#]\S+", r"\1", text, flags=re.I)
+        # 第一行前面已有时间和级别，浏览器异常还会给请求头加缩进或项目符号。
+        return re.sub(r"(?i)\b((?:set-cookie|cookie|authorization)[ \t]*:)[^\r\n]*",
+                      r"\1 [已隐藏]", text)
+
+
 def setup_logging(log_file=None, level=logging.INFO):
     """初始化日志: 控制台 + 可选的滚动文件日志。"""
     if logger.handlers:
         return
     logger.setLevel(level)
-    fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
+    fmt = OperationFormatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S")
     sh = logging.StreamHandler()
     sh.setFormatter(fmt)
     logger.addHandler(sh)
     if log_file:
         fh = RotatingFileHandler(
             str(log_file), maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
-        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        fh.setFormatter(OperationFormatter("%(asctime)s [%(levelname)s] %(message)s"))
         fh.setLevel(logging.INFO)
         logger.addHandler(fh)
 
@@ -1704,23 +1717,31 @@ async def _get_word_count(page) -> int:
     return 0
 
 
-def _prepare_body(content: str) -> str:
+def _prepare_body(content: str, *, plain_text: bool = False) -> str:
     """正文入框前的预处理: 去 Markdown 标记 + 去空行(空段落)。
 
     番茄编辑器粘贴纯文本时, 空行会生成多余空段落, 故逐行剔除纯空白行,
-    段落之间用单个换行衔接。"""
-    text = strip_md_formatting(content)
+    段落之间用单个换行衔接。
+
+    plain_text=True 用于 ANI skill 已审计的番茄上传版：它本来就是纯文本成品，
+    首行标题已剥掉，这里只归一换行/去空行，不能再跑 Markdown 清洗改字。
+    """
+    if plain_text:
+        text = (content or "").replace("\r\n", "\n").replace("\r", "\n")
+    else:
+        text = strip_md_formatting(content)
     return "\n".join(ln for ln in text.splitlines() if ln.strip())
 
 
-async def fill_chapter(page, chapter_num: str | None, title: str, content: str):
+async def fill_chapter(page, chapter_num: str | None, title: str, content: str,
+                       *, plain_text: bool = False):
     """
     在编辑器页面填入章节内容。
 
     全部通过 page.evaluate 直接操作 DOM，不使用 Playwright 的
     locator.click()/fill()，这样即使有弹窗/引导层遮挡也不会失败。
     """
-    plain_content = _prepare_body(content)
+    plain_content = _prepare_body(content, plain_text=plain_text)
 
     await page.evaluate(
         """([chapterNum, title, content]) => {
@@ -2044,6 +2065,22 @@ async def wait_book_list_ready(page, *, timeout_s=15, poll_ms=500):
         if time.monotonic() >= deadline:
             return False, state
         await page.wait_for_timeout(poll_ms)
+
+
+async def read_book_list(page):
+    """侧栏先渲染、作品卡片稍后到达时，短暂等候后再判空。"""
+    ready, state = await wait_book_list_ready(page)
+    books = await page.evaluate(BOOKS_JS)
+    if ready and not books:
+        logger.info("作品列表暂时为空，正在等作品卡片加载…")
+        for _ in range(4):
+            await page.wait_for_timeout(500)
+            state = await page.evaluate(BOOK_PAGE_STATE_JS)
+            books = await page.evaluate(BOOKS_JS)
+            if books:
+                break
+        ready = bool(state.get("shell") and not state.get("spinning"))
+    return books, ready, state
 
 
 def describe_book_page(state, books=()):
@@ -2679,20 +2716,27 @@ _FETCH_ITEMS_JS = r"""async (u) => {
     // replace 匹配不上是静默 no-op：那样每一波都在取同一页（或服务端默认
     // 页大小），第 0 页短于预期就被当成"全书就这么多"。对账拿这份当真相，
     // 半份数据会把几百章报成"平台上没有"，用户照单补传就是几百章重复。
-    if (!/page_index=\d+/.test(u) || !/page_count=\d+/.test(u)) {
+    if (!/[?&]page_index=\d+(?:&|$)/.test(u) || !/[?&]page_count=\d+(?:&|$)/.test(u)) {
         return {error: '签名 URL 里没有 page_index/page_count，无法翻页'};
     }
     const getPage = async (pg, size) => {
-        const uu = u.replace(/page_index=\d+/, 'page_index=' + pg)
-                    .replace(/page_count=\d+/, 'page_count=' + size);
+        const uu = u.replace(/([?&])page_index=\d+/, '$1page_index=' + pg)
+                    .replace(/([?&])page_count=\d+/, '$1page_count=' + size);
         let r, j;
         try {
             r = await fetch(uu, {credentials: 'include'});
-            j = await r.json();
+            if (!r.ok) return {error: '第' + pg + '页 HTTP ' + r.status};
+            // item_id 可能是未加引号的长整数。字符串化已经舍入的 Number
+            // 无法找回原 ID；用原始 JSON 数字文本，无法保真时下方拒绝使用。
+            j = typeof r.text === 'function'
+                ? JSON.parse(await r.text(), (key, val, ctx) =>
+                    (key === 'item_id' || key === 'volume_id') &&
+                    typeof val === 'number' && !Number.isSafeInteger(val) &&
+                    ctx && /^\d+$/.test(ctx.source) ? ctx.source : val)
+                : await r.json();
         } catch (e) {
             return {error: '第' + pg + '页请求失败: ' + e};
         }
-        if (!r.ok) return {error: '第' + pg + '页 HTTP ' + r.status};
         if (j && j.code !== undefined && j.code !== 0 && j.code !== '0') {
             return {error: '第' + pg + '页接口 code=' + j.code +
                            ' ' + (j.message || '')};
@@ -2701,12 +2745,19 @@ _FETCH_ITEMS_JS = r"""async (u) => {
         // 2026-08-28 实测: 本卷总章数在 total_count（任何 page_index/page_count
         // 都返回它），j.data.total 恒为 null —— 早先只认 total 的写法等于这条
         // "少了就报错"的守卫从来没生效过。留着 total 兜底以防平台哪天换回去。
-        const tc = typeof j.data.total_count === 'number' ? j.data.total_count
-                 : (typeof j.data.total === 'number' ? j.data.total : null);
+        const asCount = v => (Number.isSafeInteger(v) && v >= 0) ? v :
+            (typeof v === 'string' && /^\d+$/.test(v) && Number.isSafeInteger(Number(v))
+                ? Number(v) : null);
+        const rawCount = j.data.total_count ?? j.data.total;
+        const tc = asCount(rawCount);
+        if (rawCount != null && tc === null)
+            return {error: '第' + pg + '页章节总数无效，请刷新重试'};
+        if (j.data.item_list != null && !Array.isArray(j.data.item_list))
+            return {error: '第' + pg + '页章节清单格式异常，请刷新重试'};
         return {list: j.data.item_list || [], total: tc};
     };
     const crawl = async (size) => {
-        const out = [], seen = new Set();
+        const out = [], seen = new Map();
         let total = null;
         for (let base = 0; base < MAX_PAGES; base += WAVE) {
             const pages = await Promise.all(Array.from(
@@ -2718,14 +2769,36 @@ _FETCH_ITEMS_JS = r"""async (u) => {
             // 情况下这一波 grew===0，下面就停了，不会空转到 MAX_PAGES。
             let grew = 0;
             for (const pgres of pages) {
-                if (pgres.total !== null) total = pgres.total;
+                if (pgres.total !== null) {
+                    if (total !== null && total !== pgres.total)
+                        return {error: '翻页期间平台章节总数变化，请刷新重试'};
+                    total = pgres.total;
+                }
                 for (const x of pgres.list) {
-                    if (x.item_id !== undefined && seen.has(x.item_id)) continue;
-                    if (x.item_id !== undefined) seen.add(x.item_id);
+                    if (!x || typeof x !== 'object')
+                        return {error: '章节列表含无效记录，请刷新重试'};
+                    const id = x.item_id_str || x.item_id;
+                    const vid = x.volume_id_str || x.volume_id;
+                    if ([id, vid].some(n => n != null && typeof n !== 'string'
+                            && (!Number.isSafeInteger(n) || n <= 0)))
+                        return {error: '章节或分卷 ID 超出可核实范围，请刷新重试'};
+                    const key = String(id ?? '').trim();
+                    if (!key) return {error: '章节列表缺少章节 ID，请刷新重试'};
+                    // 重叠页可以去重，但翻页时同一 ID 换了位置或内容，不能保留旧行。
+                    if (seen.has(key)) {
+                        const prev = seen.get(key);
+                        if (prev.index !== x.index || prev.title !== x.title ||
+                            prev.volume_id !== vid || prev.display_status !== x.display_status ||
+                            prev.timer_time !== x.timer_time)
+                            return {error: '翻页期间同一章节 ID 的信息发生变化，请刷新重试'};
+                        continue;
+                    }
                     out.push({index: x.index, title: x.title,
                         display_status: x.display_status, timer_time: x.timer_time,
-                        create_time: x.create_time, item_id: x.item_id,
+                        create_time: x.create_time, item_id: key,
+                        volume_id: vid,
                         cant_modify_reason: x.cant_modify_reason});
+                    seen.set(key, out[out.length - 1]);
                     grew++;
                 }
             }
@@ -2736,14 +2809,15 @@ _FETCH_ITEMS_JS = r"""async (u) => {
             // 多发一波（多是空页）是这里唯一划算的代价。
             if (!pages[pages.length - 1].list.length) break;
         }
-        // 平台自己报的总章数就是判据: 少一条都不算数。这条守住了才谈得上"准"——
-        // 翻页停在哪、有没有空洞、分页认不认 page_index 全都不必猜，对不上就炸。
-        // 多出来不管（抓取途中刚发布了新章，不是数据丢失）。
+        // 多出来也不能据此排位置：两页跨过一次删章或新增，可能拼出过期的目录。
         if (total !== null && out.length < total) {
             return {error: '章节列表只取到 ' + out.length + '/' + total +
                            ' 条（分页被平台截断？），拒绝返回半份数据'};
         }
-        return {items: out};
+        if (total !== null && out.length > total)
+            return {error: '章节列表取到 ' + out.length + ' 条，超过平台报告的 ' +
+                           total + ' 条，请刷新重试'};
+        return {items: out, total};
     };
     const res = await crawl(PAGE_SIZE);
     if (!res.error) return res;
@@ -2857,13 +2931,15 @@ def api_items_to_rows(items, book_id):
             timer = int(it.get("timer_time") or 0)
         except (TypeError, ValueError):
             timer = 0
+        d = t = None
         if ts > 0:
-            dt = datetime.fromtimestamp(ts)
-            d, t = dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
-        else:
-            d = t = None
+            try:
+                dt = datetime.fromtimestamp(ts)
+                d, t = dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M")
+            except (OSError, OverflowError, ValueError):
+                pass  # 单章时间异常也要能查看其余目录
         item_id = it.get("item_id")
-        idx = it.get("index")
+        idx = it.get("pos", it.get("index"))
         rows.append({
             "title": title,
             "chapterNum": chapter_title_num(title),
@@ -2875,8 +2951,7 @@ def api_items_to_rows(items, book_id):
             # 平台真状态：算队尾、找末章都要用它们，别从格式化字符串反推。
             "display_status": ds,
             "timer_time": timer,
-            # 卷内位置（接口的 index）。单卷书它就是全书位置；多卷书要靠
-            # global_position 换算成全书位置（见 fetch_chapter_items）。
+            # 全书读取已核实 pos。只抓当前卷时保留原始排序值，不能据它判断全书缺口。
             "pos": idx if isinstance(idx, int) and not isinstance(idx, bool) else None,
             # 平台明说不能改的理由。带着它，修改模式才能说清「为什么改不了」
             # —— 只说「审核不通过的章可以改」，碰上带理由的那一种就是死路。
@@ -2924,7 +2999,7 @@ def is_unpublished(display_status):
 
 
 def item_position(it):
-    """这一章在全书的位置（多卷书已换算过全书位置；单卷书就是 index）。
+    """这一章在全书的位置（优先用核实过的 pos，旧数据才回退到 index）。
 
     位置是**读者看到的顺序**，跟标题里的「第N章」不是一回事 —— 这个项目
     存在的全部理由就是这两者会错开。
@@ -3303,6 +3378,8 @@ _SIGNED_CHAPTER_LIST_JS = r"""() => {
     }
     return best;
 }"""
+_SIGNED_VOLUME_LIST_JS = _SIGNED_CHAPTER_LIST_JS.replace(
+    "chapter/chapter_list", "volume/volume_list")
 
 
 VOLUME_INDEX_STRIDE = 10000    # index = 卷序号(0起) * 10000 + 卷内位置
@@ -3316,8 +3393,8 @@ def global_position(index, offsets):
     即 index = 卷序号(0 起) * 10000 + 卷内位置。全书位置 = 前面各卷章数之和
     + 卷内位置，365 章逐条比对「全局位置 == 标题第N章」零偏差。
 
-    offsets: {卷序号: 前面各卷 item_count 之和}。单卷书 offsets={0:0}，
-    此时返回值就等于 index，与单卷逻辑完全一致（所以调用方不必分叉）。
+    offsets: {卷序号: 前面各卷 item_count 之和}。返回的是初步位置。
+    删除过章节时卷内排序值可能没有重排，须再由 _verified_volume_positions 核对。
     """
     vol = index // VOLUME_INDEX_STRIDE
     return offsets.get(vol, 0) + index % VOLUME_INDEX_STRIDE
@@ -3325,11 +3402,100 @@ def global_position(index, offsets):
 
 async def fetch_volume_list(page, signed_volume_url):
     """按 index 升序返回 [{volume_id, volume_name, item_count, index}]。"""
-    data = await page.evaluate(
-        "async (u) => (await (await fetch(u, {credentials:'include'})).json())",
+    raw = await page.evaluate(
+        """async (u) => {
+            const r = await fetch(u, {credentials:'include'});
+            if (!r.ok) throw new Error('分卷列表 HTTP ' + r.status);
+            return await r.text();
+        }""",
         signed_volume_url)
-    vols = ((data or {}).get("data") or {}).get("volume_list") or []
+    # Python 读取原始 JSON 可以完整保留 19 位的数字分卷 ID。
+    data = json.loads(raw) if isinstance(raw, str) else raw
+    if not isinstance(data, dict) or not isinstance(data.get("data"), dict):
+        raise RuntimeError("平台没有返回分卷数据，请刷新作品后重试。")
+    payload = data["data"]
+    vols = payload.get("volume_list")
+    total = payload.get("total_count")
+    # 即使已返回的每卷章数都对得上，也不能把被截断的卷列表认作整本书。
+    if (data.get("code", 0) not in (0, "0") or not isinstance(vols, list)
+            or (total is not None and (not str(total).isdecimal() or _spec_int(total) != len(vols)))):
+        raise RuntimeError("平台返回的分卷列表不完整，请刷新作品后重试。")
+    seen_ids, seen_indices = set(), set()
+    for v in vols:
+        if not isinstance(v, dict):
+            raise RuntimeError("分卷清单中有无法识别的分卷，请刷新重试。")
+        v["volume_id"] = str(v.get("volume_id_str") or v.get("volume_id") or "").strip()
+        if not v["volume_id"] or v["volume_id"] in seen_ids:
+            raise RuntimeError("分卷清单缺少分卷 ID 或 ID 重复，请刷新重试。")
+        seen_ids.add(v["volume_id"])
+        if "index" in v:
+            if not str(v["index"]).isdecimal():
+                raise RuntimeError("分卷清单中的卷序号无效，请刷新重试。")
+            v["index"] = int(v["index"])
+            if v["index"] in seen_indices:
+                raise RuntimeError(f"分卷清单中的卷序号 {v['index']} 重复，请刷新重试。")
+            seen_indices.add(v["index"])
+        if str(v.get("item_count", "")).isdecimal():
+            v["item_count"] = int(v["item_count"])
+    if seen_indices and len(seen_indices) != len(vols):
+        raise RuntimeError("部分分卷缺少卷序号，无法确定全书顺序，请刷新重试。")
     return sorted(vols, key=lambda v: v.get("index", 0))
+
+
+def _verified_volume_positions(volume, rows, total, offset):
+    """在一卷的章数和顺序都有独立依据时，把接口排序键换成读者位置。"""
+    name = volume.get("volume_name") or "未命名分卷"
+    vid = str(volume.get("volume_id") or "").strip()
+    declared = volume.get("item_count")
+    if declared in (None, "") and type(total) is int and total == len(rows):
+        # 不能用 len(rows) 自证完整。chapter_list 的 total_count 是本卷总数，
+        # 即使 volume_list 没有 item_count，也有独立的分页总数可用。
+        declared = volume["item_count"] = total
+        logger.info("分卷「%s」未给出章数，已用章节接口总数核对 %s 章。", name, total)
+    if any(str(row.get("volume_id") or "").strip() not in ("", vid) for row in rows):
+        raise RuntimeError(f"分卷「{name}」返回了其他卷的章节，已停止核对。请刷新作品重试。")
+    if total is not None and (type(total) is not int or total != len(rows)):
+        raise RuntimeError(f"分卷「{name}」章节接口报告 {total} 章，实际读到 {len(rows)} 章，请刷新重试。")
+    if str(declared) != str(len(rows)):
+        logger.warning("分卷「%s」报告 %s 章，读到 %s 章，章节接口总数 %s。",
+                       name, declared if declared is not None else "未知", len(rows), total)
+        return
+    keys = [r["index"] for r in rows]
+    expected = set(range(offset + 1, offset + len(rows) + 1))
+    if {r["pos"] for r in rows} == expected:
+        return
+    # 2026-12-26 实测：第一卷 30 章的 index 是 46..75，下一卷的序号是 11，
+    # 直接累加会让两卷位置重叠。只有 ID、排序键唯一且接口顺序单调才按排名折算；
+    # 稀疏键还须有独立分页总数佐证。原始 index 保留供确认前后比对。
+    ids = {str(row.get("item_id") or "").strip() for row in rows}
+    if "" in ids or len(ids) != len(rows):
+        raise RuntimeError(f"分卷「{name}」的章节 ID 缺失或重复，无法核实位置，请刷新重试。")
+    ordered = sorted(keys)
+    zero_based = {r["pos"] for r in rows} == set(range(offset, offset + len(rows)))
+    if not zero_based and (total is None or any(not row.get("volume_id") for row in rows)):
+        raise RuntimeError(f"分卷「{name}」的排序值不连续或不从 1 起，"
+                           "缺少章节接口总数或分卷 ID，无法核实位置。请刷新重试。")
+    if (not vid or len(set(keys)) != len(rows)
+            or (keys != ordered and keys != ordered[::-1])):
+        raise RuntimeError(f"分卷「{name}」的章节位置不完整或顺序无法核实，"
+                           f"读到 {len(rows)} 章，排序值 {ordered[0]} 至 {ordered[-1]}。请刷新重试。")
+    for position, row in enumerate(sorted(rows, key=lambda r: r["index"]), offset + 1):
+        row["pos"] = position
+    logger.info("分卷「%s」按卷内顺序核实 %d 章，原始排序值 %s 至 %s，全书位置 %s 至 %s。",
+                name, len(rows), ordered[0], ordered[-1], offset + 1, offset + len(rows))
+
+
+def _list_url_for_book(url, endpoint, book_id):
+    """页面复用时可能留着上一本书的请求。带作品 ID 的地址必须逐个核实。"""
+    from urllib.parse import parse_qs, urlsplit
+
+    if not isinstance(url, str) or endpoint not in url:
+        return False
+    parsed = urlsplit(url)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    return (endpoint in parsed.path and
+            all(value == str(book_id) for key in ("book_id", "bookId")
+                for value in query.get(key, ())))
 
 
 async def fetch_chapter_items(page, book_id):
@@ -3342,7 +3508,7 @@ async def fetch_chapter_items(page, book_id):
     每个 item 额外带:
       pos         全书第几个位置（跨卷连续，见 global_position）
       volume_id / volume_name
-    单卷作品 pos == index，与单卷逻辑完全一致。
+    原始 index 不变。即使只有一卷，删章后也不能假定 pos == index。
 
     signed_url 供调用方继续按页回读做对账；volumes 是卷列表（长度即卷数）。
 
@@ -3354,9 +3520,9 @@ async def fetch_chapter_items(page, book_id):
     seen_ch, seen_vol = [], []
 
     def _grab(r):
-        if "chapter/chapter_list" in r.url:
+        if _list_url_for_book(r.url, "chapter/chapter_list", book_id):
             seen_ch.append(r.url)
-        elif "volume/volume_list" in r.url:
+        elif _list_url_for_book(r.url, "volume/volume_list", book_id):
             seen_vol.append(r.url)
 
     # 用完必须摘掉：本函数在长任务里会被反复调用（每次对账都可能重取签名），
@@ -3371,13 +3537,52 @@ async def fetch_chapter_items(page, book_id):
                 break
             await page.wait_for_timeout(250)
         if not seen_ch:
-            raise RuntimeError("没抓到 chapter_list 请求，页面结构可能已变")
+            # 2026-12-26 实测：番茄 SPA 在同一地址重新进入章节管理页时，
+            # 可能复用已有页面状态，不再触发 request 事件；但浏览器的
+            # Resource Timing 仍保留页面自己发出的签名 URL。先从那里取，
+            # 避免一次正常的 SPA 复用被误报成“页面结构已变”。
+            try:
+                signed = await page.evaluate(_SIGNED_CHAPTER_LIST_JS)
+            except Exception:
+                signed = None
+            if _list_url_for_book(signed, "chapter/chapter_list", book_id):
+                seen_ch.append(signed)
+        if not seen_ch:
+            # Resource Timing 也没有时，强制刷新一次。goto 同地址在 SPA
+            # 下可能是 no-op，reload 才会重新触发 chapter_list 请求。
+            try:
+                await page.reload(wait_until="domcontentloaded",
+                                  timeout=get_browser_timeout())
+            except Exception:
+                pass
+            for _ in range(40):
+                if seen_ch:
+                    break
+                await page.wait_for_timeout(250)
+        if not seen_ch:
+            cur_url = page.url
+            try:
+                cur_title = await page.title()
+            except Exception:
+                cur_title = ""
+            raise RuntimeError(
+                f"没抓到 chapter_list 请求（当前页 {cur_url} / {cur_title}），"
+                "页面结构可能已变")
         # volume_list 通常先于 chapter_list 发出，但别赌时序——再宽限几秒。
         # 多卷书漏了卷列表不是"降级"，是 pos 全错（见铁律②），所以必须等。
         for _ in range(6):
             if seen_vol:
                 break
             await page.wait_for_timeout(500)
+        # 同地址复用页面时，卷列表请求和章节请求可能一起漏掉。仅找回章节
+        # 请求会让第一卷看起来像全书，不能据此判定后面各卷的章不存在。
+        if not seen_vol:
+            try:
+                signed_vol = await page.evaluate(_SIGNED_VOLUME_LIST_JS)
+                if _list_url_for_book(signed_vol, "volume/volume_list", book_id):
+                    seen_vol.append(signed_vol)
+            except Exception:
+                pass
         ch_url = seen_ch[-1]
 
         vols = []
@@ -3385,7 +3590,14 @@ async def fetch_chapter_items(page, book_id):
             try:
                 vols = await fetch_volume_list(page, seen_vol[-1])
             except Exception as e:
-                logger.debug(f"取分卷列表失败，按单卷处理: {e}")
+                logger.warning("读取分卷失败，仅能读取当前卷，无法核实全书。原因：%s", e)
+        else:
+            logger.warning("未捕获当前作品的分卷请求，无法核实全书。")
+
+        # 2026-12-26 实测 volume_list 每一行都带 book_id。即使页面请求地址没带
+        # 作品 ID，也能再排除上一本书的返回值，不能借错书的分卷去替换查询参数。
+        if any(v.get("book_id") is not None and str(v["book_id"]) != str(book_id) for v in vols):
+            raise RuntimeError("分卷清单中有其他作品的分卷，已停止核对。请刷新作品重试。")
 
         # 逐卷抓；偏移量按卷序累加，得到跨卷连续的全书位置
         items, acc = [], 0
@@ -3399,27 +3611,36 @@ async def fetch_chapter_items(page, book_id):
                 if (v is not None and isinstance(v.get("index"), int) and v["index"] >= 1)
                 else ordinal
             )
-            # volume_id=\d* 兼容空参数值（\d+ 匹配不上会静默抓成当前卷）
-            url = ch_url if v is None else re.sub(
-                r"volume_id=\d*", f"volume_id={v['volume_id']}", ch_url, count=1)
+            url = ch_url
+            if v is not None:
+                # 只替换完整的参数，避免把前一个参数名末尾的 volume_id 当成目标。
+                url, replaced = re.subn(r"([?&])volume_id=\d*(?=&|$)",
+                                        lambda m: m[1] + "volume_id=" + v["volume_id"], ch_url)
+                if replaced > 1 or (not replaced and len(vols) > 1):
+                    raise RuntimeError("无法确定章节列表的分卷参数，已停止核对。请刷新作品重试。")
             res = await page.evaluate(_FETCH_ITEMS_JS, url)
             if res.get("error"):
-                raise RuntimeError(f"抓取章节列表失败: {res['error']}")
+                name = v.get("volume_name") if v else None
+                raise RuntimeError(f"抓取「{name or '当前卷'}」章节列表失败: {res['error']}")
             got = res.get("items") or []
+            for it in got:
+                if isinstance(it.get("index"), str) and it["index"].isdecimal():
+                    it["index"] = int(it["index"])
+                if type(it.get("index")) is not int or it["index"] < 0:
+                    raise RuntimeError(f"第 {ordinal + 1} 卷有章节缺少有效位置，请刷新重试。")
             bad = [it["index"] for it in got
                    if it["index"] // VOLUME_INDEX_STRIDE != vol_slot]
             if bad:
                 raise RuntimeError(
                     f"卷{ordinal + 1} 抓回的 index 不符（如 {bad[:3]}，期望槽位 {vol_slot}），"
                     f"疑似 volume_id 替换未生效或平台编号规则已变——中止以防错位")
-            if v is not None and got and len(got) != (v.get("item_count") or len(got)):
-                logger.warning(f"  卷「{v.get('volume_name')}」抓到 {len(got)} 章，"
-                               f"与卷信息声明的 {v.get('item_count')} 不一致")
             for it in got:
                 # 走 global_position 而不是内联公式: demo 里的多卷断言测的就是它，
                 # 内联一份等于断言盖不住生产路径（卷偏移算错=全书错位，代价极大）
                 it["pos"] = global_position(it["index"], {vol_slot: acc})
-                if v is not None:
+            if v is not None:
+                _verified_volume_positions(v, got, res.get("total"), acc)
+                for it in got:
                     it["volume_id"] = v.get("volume_id")
                     it["volume_name"] = v.get("volume_name")
             items.extend(got)
@@ -4143,6 +4364,10 @@ async def confirm_chapter_on_platform(page, url_holder, num, *,
     deadline = time.monotonic() + window_s
     clean_probe = False   # 窗口内是否至少成功问到过一次章节列表
     last_err = ""
+    # 只用当前页监听到的签名 URL 可能命中旧卷：发布成功后 SPA 有时只
+    # 刷新目录 DOM，不重新发带新 volume_id 的请求。记录一次全书刷新，
+    # 作为卷探针超时后的最后核验，避免已落地章节被误判成失败。
+    fallback_checked = False
     while True:
         try:
             probe_url = url_holder[-1]
@@ -4161,6 +4386,22 @@ async def confirm_chapter_on_platform(page, url_holder, num, *,
             titles = (res or {}).get("titles") or []
             if any(chapter_title_num(t) == num for t in titles):
                 return True
+        if (time.monotonic() >= deadline and not fallback_checked and volume_id):
+            fallback_checked = True
+            try:
+                # confirm_chapter_on_platform 的历史签名没有 book_id 参数，
+                # 从当前章节管理页 URL 提取；提取不到就保留原有对账兜底。
+                m = re.search(r"/chapter-manage/(\d+)", page.url or "")
+                if m:
+                    all_items, _, _ = await fetch_chapter_items(page, m.group(1))
+                    if any(chapter_title_num(x.get("title")) == num
+                           for x in all_items):
+                        logger.warning(
+                            f"  第{num}章已在平台目录中找到，但当前签名 URL 的分卷探针未命中；"
+                            "按全书目录确认成功")
+                        return True
+            except Exception as exc:
+                last_err = f"分卷探针失败；全书回查也失败: {exc}"
         if time.monotonic() >= deadline:
             if not clean_probe:
                 # 整个窗口一次都没问通（接口挂了/限流）——此时判"没落地"会造成
@@ -4185,6 +4426,24 @@ def find_missing_after_batch(items, claimed_nums):
     present = {chapter_title_num(x.get("title")) for x in items}
     present.discard(None)
     return sorted(n for n in claimed_nums if n is not None and n not in present)
+
+
+def chapter_location_diagnostics(items, claimed_nums):
+    """返回已存在但位置/分卷异常的批次章节诊断。
+
+    番茄章节号只是标题文本；删卷重建后，章节可能仍存在，但卷序或全书
+    位置与本批预期不同。该诊断只用于告警，不把“已存在”改判成“缺失”。
+    """
+    rows = []
+    for item in items:
+        num = chapter_title_num(item.get("title"))
+        if num in claimed_nums:
+            rows.append({
+                "num": num,
+                "pos": item.get("pos"),
+                "volume": item.get("volume_name") or "未识别分卷",
+            })
+    return sorted(rows, key=lambda x: (x["num"], x["pos"] or 0))
 
 
 # 草稿接口的每页上限比章节接口低: 实测 page_count=30 可以、50 起就返回
@@ -4231,7 +4490,7 @@ _DRAFT_LIST_JS = r"""async ([u, per]) => {
 }"""
 
 
-async def fetch_draft_list(page, book_id):
+async def fetch_draft_list(page, book_id, *, require_total=False):
     """抓草稿箱真实内容，返回 (drafts, total_count)。
 
     草稿箱走 /api/author/chapter/draft_list/v1（与章节列表不是同一个接口）。
@@ -4239,7 +4498,7 @@ async def fetch_draft_list(page, book_id):
     seen = []
 
     def _grab(r):
-        if "chapter/draft_list" in r.url:
+        if _list_url_for_book(r.url, "chapter/draft_list", book_id):
             seen.append(r.url)
 
     page.on("request", _grab)
@@ -4268,6 +4527,8 @@ async def fetch_draft_list(page, book_id):
         # min(limit, total) 直接崩，GUI 的 if not total 又会误报「草稿箱是
         # 空的」而不去清理。拿不到就退回已抓到的条数。
         _total = res.get("total")
+        if require_total and (type(_total) is not int or _total != len(_drafts)):
+            raise RuntimeError("草稿箱章数无法核实，请刷新作品后重试。")
         if not isinstance(_total, int):
             _total = len(_drafts)
         return _drafts, _total
@@ -4276,6 +4537,205 @@ async def fetch_draft_list(page, book_id):
             page.remove_listener("request", _grab)
         except Exception:
             pass
+
+
+SKIP_EXISTING_HELP = (
+    "按当前作品全书的章号和标题跳过已有章节。存草稿时还会核对草稿箱。"
+    "同号不同名或无法核实清单时停止上传。")
+ALL_EXISTING = "所选章节都已存在，无需上传。"
+
+
+def _draft_snapshot(drafts):
+    # 部分分页重复返回第一页时，抓取条数也可能恰好等于总数。
+    rows = [(str(d.get("item_id") or "").strip(), d.get("title") or "") for d in drafts]
+    if any(not key for key, _ in rows) or len({key for key, _ in rows}) != len(rows):
+        raise RuntimeError("草稿箱有重复或缺失的章节 ID，请刷新作品后重试。")
+    return tuple(sorted(rows))
+
+
+class ChapterCatalog:
+    """一次读取的全书目录。绝不拿修改模式缓存的某一卷判断全书是否已有某章。"""
+
+    def __init__(self, book_id, items, volumes, drafts=None):
+        from fanqie_ext import schedule_snapshot
+
+        self.book_id = str(book_id)
+        self.items = sorted(items, key=item_position)
+        self.volumes = volumes or []
+        self.drafts = drafts
+        self.draft_snapshot = _draft_snapshot(drafts) if drafts is not None else None
+        self.draft_error = ""
+        self.inventory_error = ""
+        try:
+            self.snapshot = schedule_snapshot(self.items, self.volumes)
+        except RuntimeError as exc:
+            # 允许只读查看已取回的部分，但不能把未取回的章当作新章。
+            self.snapshot = None
+            self.inventory_error = f"{exc}请重新读取平台章节。"
+        self.queue_info = None
+        self.queue_error = ""
+        if self.snapshot is not None:
+            try:
+                self.queue_info = queue_summary(queue_state(self.items))
+            except (OSError, OverflowError, ValueError):
+                # 一个损坏的时间戳不能让整本书无法查看，也不能用来推荐起排日期。
+                self.queue_error = "平台排期时间异常，请核对「平台章节…」后再排期。"
+        self.rows = api_items_to_rows(self.items, book_id)
+        for row, it in zip(self.rows, self.items):
+            row["item_id"] = str(it.get("item_id") or "").strip()
+            row["volume_id"] = str(it.get("volume_id") or "")
+            row["volume"] = it.get("volume_name") or "未标分卷"
+            if row["display_status"] == DISPLAY_REVIEWING_PUBLISHED:
+                row["status"] = "修改审核中"
+
+    def select(self, volume_id=None, search=""):
+        """下拉框按 ID 筛卷，避免同名卷串在一起。纯数字精确找章号。"""
+        query = search.strip().casefold()
+        num = _spec_int(query) if query.isdecimal() else None
+        return [row for row in self.rows
+                if (volume_id is None or row["volume_id"] == str(volume_id))
+                and (row["chapterNum"] == num if num is not None
+                     else query in row["title"].casefold())]
+
+    def summary(self):
+        if self.snapshot is None:
+            return self.inventory_error
+        if not self.rows:
+            return "作品暂无章节"
+        return f"共 {len(self.volumes)} 卷，{len(self.rows)} 章"
+
+    def require_for_upload(self, *, scheduled=False):
+        if self.snapshot is None:
+            raise ValueError(self.inventory_error)
+        if scheduled and self.queue_error:
+            raise ValueError(self.queue_error)
+
+    def volume_labels(self):
+        counts = Counter(row["volume_id"] for row in self.rows)
+        for i, v in enumerate(self.volumes, 1):
+            vid = str(v.get("volume_id") or "")
+            name = v.get("volume_name") or "未命名分卷"
+            count = counts[vid]
+            label = f"{count} 章" if count else "空卷"
+            if self.snapshot is None:
+                label = f"已读取 {count} 章" if count else "未核实"
+            yield vid, f"{i}. {name}（{label}）"
+
+
+def catalog_row_values(row):
+    n = row["chapterNum"]
+    when = f"{row['date']} {row['time']}" if row["date"] else "—"
+    return (row["pos"] or "—", f"第{n}章" if n is not None else "—",
+            row["title"] or "（无标题）", row["volume"], row["status"], when)
+
+
+async def read_chapter_catalog(page, book_id, *, with_drafts=False):
+    # 页面初次进入时分卷和章数可能还在更新。只重读一次整个目录，不把两次的
+    # 章节拼在一起。写入前仍要与用户确认过的那次快照逐项比对。
+    catalog = None
+    for attempt in range(2):
+        try:
+            items, _, volumes = await fetch_chapter_items(page, book_id)
+        except RuntimeError as exc:
+            if attempt:
+                if catalog is not None:
+                    logger.warning("重读平台目录失败，保留上次的只读结果。%s", exc)
+                    return catalog
+                raise
+            logger.warning("读取平台目录失败，重新读取一次。%s", exc)
+        else:
+            catalog = ChapterCatalog(book_id, items, volumes)
+            counts = Counter(r["volume_id"] for r in catalog.rows)
+            logger.info("目录读取到 %d 卷、%d 章%s", len(volumes or []), len(items),
+                        "。各卷读取数/平台章数：" + "、".join(
+                            f"{v.get('volume_name') or '未命名'} "
+                            f"{counts[str(v.get('volume_id'))]}/{v.get('item_count', '未知')}"
+                            for v in volumes) if volumes else "。")
+            if catalog.snapshot is not None:
+                statuses = Counter(row["status"] for row in catalog.rows)
+                details = "、".join(f"{status} {count} 章" for status, count in statuses.items())
+                logger.info("平台目录核对完成，%s%s。", catalog.summary(),
+                            f"（{details}）" if details else "")
+                break
+            logger.warning("%s%s", catalog.inventory_error, "" if attempt else "正在重新读取一次。")
+            if attempt:
+                return catalog
+        await page.wait_for_timeout(750)
+    if with_drafts:
+        try:
+            drafts, _ = await fetch_draft_list(page, book_id, require_total=True)
+            catalog.draft_snapshot = _draft_snapshot(drafts)
+            catalog.drafts = drafts
+            logger.info("草稿箱核对完成，已读取 %d 章。", len(drafts))
+        except Exception as exc:
+            # 草稿箱是另一份清单。读取失败时仍可查阅正文目录，但不能据此存草稿。
+            catalog.draft_error = f"草稿箱读取失败，请刷新后重试。{exc}"
+            logger.warning("%s", catalog.draft_error)
+    return catalog
+
+
+def filter_existing_chapters(catalog, parsed, *, is_draft, indices=None):
+    """返回原列表中要传的索引及跳过摘要。先筛选再排期，不给跳过的章留时间槽。"""
+    catalog.require_for_upload()
+    if is_draft and catalog.drafts is None:
+        raise ValueError(catalog.draft_error or "还没核对草稿箱，请刷新作品后重试。")
+
+    existing = {}
+    for row in catalog.rows:
+        n = row["chapterNum"]
+        if n is None:
+            raise ValueError(f"平台「{row['title'][:32]}」无法识别章号，请先核对平台章节。")
+        if n in existing:
+            raise ValueError(f"平台有多个第{n}章，无法按全书章号区分。请先核对分卷和章号。")
+        existing[n] = row["title"]
+    drafts = {}
+    if is_draft:
+        for d in catalog.drafts:
+            title = str(d.get("title") or "").strip()
+            n = chapter_title_num(title)
+            if n is not None:
+                drafts.setdefault(n, []).append(title)
+
+    kept, skipped, saved = [], [], []
+    seen = set()
+    top = last = max(existing, default=0)
+    for i in range(len(parsed)) if indices is None else indices:
+        raw_num, title, _ = parsed[i]
+        n = _spec_int(raw_num)
+        if n is None or n < 1:
+            raise ValueError(f"本地「{title[:32]}」缺少有效章号，请补上章号后重新扫描。")
+        if n in seen:
+            raise ValueError(f"本地有多个第{n}章，请核对文件夹和分卷，避免重复上传。")
+        seen.add(n)
+        hits = [existing[n]] if n in existing else drafts.get(n, [])
+        if hits:
+            # 平台只有标题字符串。单看第 N 章会把错书、分卷重新编号等误当作已传。
+            for hit in hits:
+                if _title_key(_strip_chapter_prefix(hit), n) != _title_key(title, n):
+                    raise ValueError(f"第{n}章标题不一致，平台「{hit[:32]}」，本地「{title[:32]}」。"
+                                     "请核对作品、分卷和文件夹后再上传。")
+            (skipped if n in existing else saved).append(n)
+            continue
+        if not is_draft:
+            if n <= top:
+                raise ValueError(f"第{n}章不在平台目录中，但后面已有章节。新章只能追加到书尾，"
+                                 "请先用「检查缺口」核对顺序。")
+            if n != last + 1:
+                raise ValueError(f"应接着发布第{last + 1}章，当前却是第{n}章。"
+                                 "请核对文件顺序和筛选范围，以免跳章。")
+            last = n
+        kept.append(i)
+    if kept and not is_draft:
+        for pos, n in enumerate(existing, 1):
+            if n != pos:
+                raise ValueError(f"平台第 {pos} 个位置是第{n}章，顺序有缺口或错位。"
+                                 "请先用「检查缺口」核对顺序。")
+    notes = []
+    for source, nums in (("平台", skipped), ("草稿箱", saved)):
+        if nums:
+            spec = str(nums[0]) if len(nums) == 1 else compress_chapter_nums(nums)
+            notes.append(f"已跳过{source}已有的 {len(nums)} 章（章号 {spec}）")
+    return kept, "；".join(notes)
 
 
 async def reconcile_drafts_after_batch(page, book_id, claimed_nums, fail_list):
@@ -4335,6 +4795,21 @@ async def reconcile_after_batch(page, book_id, claimed_nums, fail_list):
     if volume_count(volumes) > 1:
         logger.info(f"  （本作品 {volume_count(volumes)} 卷，已跨卷合并 {len(items)} 章对账）")
     missing = find_missing_after_batch(items, claimed_nums)
+    locations = chapter_location_diagnostics(items, claimed_nums)
+    if locations:
+        # 只提示，不把章节存在性误判成缺失；真正的缺章仍由 missing 处理。
+        pos_by_num = {}
+        for row in locations:
+            pos_by_num.setdefault(row["num"], []).append(row)
+        odd = [row for row in locations
+               if row["pos"] is not None and row["pos"] != row["num"]]
+        if odd:
+            sample = "；".join(
+                f"第{x['num']}章在全书位置{x['pos']}（{x['volume']}）"
+                for x in odd[:5])
+            logger.warning(
+                f"⚠ 批次章节已存在，但卷/位置与章号不一致：{sample}"
+                f"{'；…' if len(odd) > 5 else ''}；请先检查分卷顺序")
     if missing:
         logger.error(f"⚠ 对账发现 {len(missing)} 章日志记成功但平台上没有: "
                      f"{'、'.join(f'第{n}章' for n in missing[:20])}"
@@ -4751,7 +5226,7 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                              max_retries=2, delay=3,
                              cancel_check=None, progress_cb=None,
                              err_tag_fn=None, target_volumes=None, directory_chapters=None,
-                             expected_schedule=None):
+                             expected_schedule=None, expected_catalog=None, plain_text=False):
     """新建类批次（定时发布 / 立即发布 / 存草稿）的完整执行循环。
 
     这段循环就是当初 748 章漏 151 章的那条路径。它曾在 CLI 和 GUI 各写一份
@@ -4787,16 +5262,17 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
     # confirm_chapter_on_platform 每章都走 not url_holder 的放行分支，
     # 防漏章的守卫整批静默关闭。keep_ahead 一直是先 append 再跑的。
     sig_urls, detach_sig = watch_chapter_list_url(page)
-    # 调用方进来时页面停在编辑器（它们用 goto+wait_for_editor_ready
+    # 未开过滤时调用方进来时页面停在编辑器（它们用 goto+wait_for_editor_ready
     # 做登录校验），所以第一章本可以省一次导航。但下面的签名预取会把
     # 页面导到 chapter-manage，那个前提就不成立了——必须跟着改，否则
     # 第 1 章会在章节管理页上填正文：max_retries>0 时白烧一个超时再重试成功，
     # max_retries=0 时直接失败——而新建类是失败即停，整批当场中止。
-    on_editor = True
+    on_editor = expected_catalog is None
     tail_vol = None        # 新章追加到的那一卷（全书最后一卷）；单卷书为 None
     known_vols: list[dict] = []
     inventory = None
-    if not is_draft and (not sig_urls or directory_chapters is not None or expected_schedule is not None):
+    if (expected_catalog is not None or expected_schedule is not None
+            or (not is_draft and (not sig_urls or directory_chapters is not None))):
         try:
             inventory, _seed, _vols = await fetch_chapter_items(page, book_id)
             on_editor = False      # fetch_chapter_items 内部 goto 了 chapter-manage
@@ -4815,14 +5291,25 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
             on_editor = False      # 异常也可能发生在导航之后，不能再当停在编辑器
             logger.warning(f"  预取章节列表签名失败: {e}")
 
-    if expected_schedule is not None:
+    # 预览到点击确认之间，另一个窗口或手机可能已经传了新章。沿用每日续发的
+    # 全书快照校验；不能临时删掉一行继续发，后面每一章的排期和目标卷都可能变。
+    if expected_schedule is not None or expected_catalog is not None:
         from fanqie_ext import schedule_snapshot
         try:
-            if inventory is None or schedule_snapshot(inventory, known_vols) != expected_schedule:
+            if expected_catalog is not None:
+                if expected_catalog.book_id != str(book_id):
+                    raise RuntimeError("选择的作品与预览不一致。")
+                expected_schedule = expected_catalog.snapshot
+            if (inventory is None or expected_schedule is None
+                    or schedule_snapshot(inventory, known_vols) != expected_schedule):
                 raise RuntimeError("平台章节或分卷清单已变化，或无法重新读取。")
-        except RuntimeError as exc:
+            if is_draft and expected_catalog is not None:
+                current, _ = await fetch_draft_list(page, book_id, require_total=True)
+                if _draft_snapshot(current) != expected_catalog.draft_snapshot:
+                    raise RuntimeError("平台草稿箱已变化。")
+        except Exception as exc:
             detach_sig()
-            reason = f"{exc}已停止本轮续发，请刷新核对后再启动。"
+            reason = f"{exc}已停止本次上传，请刷新核对后再启动。"
             logger.error(reason)
             record_rest_unprocessed(fail_list, parsed, 0, len(parsed), reason=reason)
             return 0, len(parsed), fail_list
@@ -4868,14 +5355,14 @@ async def run_creation_batch(page, parsed, new_chapter_url, *, book_id,
                 ok, this_draft_id, err = await draft_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     max_retries=max_retries, skip_first_goto=(i == 0 and on_editor),
-                    err_tag=err_tag_fn(i), target_volume=tvol)
+                    err_tag=err_tag_fn(i), target_volume=tvol, plain_text=plain_text)
             else:
                 ok, err = await publish_one_chapter(
                     page, new_chapter_url, chapter_num, title, content,
                     schedule=schedule[i] if schedule else None,
                     use_ai=use_ai, max_retries=max_retries,
                     skip_first_goto=(i == 0 and on_editor), err_tag=err_tag_fn(i),
-                    target_volume=tvol)
+                    target_volume=tvol, plain_text=plain_text)
             if not ok:
                 # 重试与失败截图都在原语里做过了，这里只记账
                 fail_list.append((f"{num_str}{title}", err))
@@ -5362,53 +5849,575 @@ async def cmd_books():
     if not require_login_cli():
         return
 
-    async with async_playwright() as p:
-        browser, context = await create_context(p, headless=True)
-        page = await context.new_page()
-
-        if not await goto_with_login_retry(page, BOOK_MANAGE_URL):
-            logger.error("登录状态已失效，请重新运行 login")
-            await close_browser_safely(browser)
-            return
-        await settle_page(page)
-        ready, state = await wait_book_list_ready(page)
-
-        books = await page.evaluate(BOOKS_JS)
-
-        logger.info("")
-        if not books:
-            # 原来这里只分两种情况，并且第二种直接让用户"重新运行 login"——
-            # 而 issue #4 的用户明明登着录、书也建好了。空结果的原因不止一个，
-            # 先把页面证据摊开，再给对应的那一句建议。
-            for line in describe_book_page(state, books).split("\n"):
-                logger.error(line)
-            if not ready:
-                logger.error("→ 页面没在 15 秒内加载完，稍后重试；"
-                             "反复出现请把上面这段诊断发到 issue")
-            elif state.get("ids"):
-                logger.error("→ 这更像工具的选择器跟不上平台改版，"
-                             "请把上面这段诊断发到 issue")
-            else:
-                logger.error("→ 若这个账号确实有作品，请确认它建在"
-                             "「我的小说」而不是「短故事」下")
+    books, ready, state, error = await fetch_books_info(headless=True)
+    logger.info("")
+    if error == "AUTH_REQUIRED":
+        logger.error("登录状态已失效，请重新运行 login")
+        return
+    if error == "NO_BOOKS":
+        # 原来这里只分两种情况，并且第二种直接让用户"重新运行 login"——
+        # 而 issue #4 的用户明明登着录、书也建好了。空结果的原因不止一个，
+        # 先把页面证据摊开，再给对应的那一句建议。
+        for line in describe_book_page(state, books).split("\n"):
+            logger.error(line)
+        if not ready:
+            logger.error("→ 页面没在 15 秒内加载完，稍后重试；"
+                         "反复出现请把上面这段诊断发到 issue")
+        elif state.get("ids"):
+            logger.error("→ 这更像工具的选择器跟不上平台改版，"
+                         "请把上面这段诊断发到 issue")
         else:
-            logger.info(f"找到 {len(books)} 部作品:")
-            logger.info("-" * 60)
-            for i, b in enumerate(books):
-                logger.info(f"  {i+1}. {b['name']}")
-                logger.info(f"     ID: {b['bookId']}")
-                logger.info(f"     {b['chapters']}章 | {b['words']}字 | {b['status']}")
-                logger.info("")
-            logger.info("-" * 60)
-            logger.info("上传时使用:  python fanqie_upload.py upload <目录> --book-id <ID>")
+            logger.error("→ 若这个账号确实有作品，请确认它建在"
+                         "「我的小说」而不是「短故事」下")
+        return
 
-        await save_auth(context)
-        await close_browser_safely(browser)
+    logger.info(f"找到 {len(books)} 部作品:")
+    logger.info("-" * 60)
+    for i, b in enumerate(books):
+        logger.info(f"  {i+1}. {b['name']}")
+        logger.info(f"     ID: {b['bookId']}")
+        logger.info(f"     {b['chapters']}章 | {b['words']}字 | {b['status']}")
+        logger.info("")
+    logger.info("-" * 60)
+    logger.info("上传时使用:  python fanqie_upload.py upload <目录> --book-id <ID>")
+
+
+async def fetch_books_info(*, headless=True):
+    """读取作家后台作品列表，供人类 `books` 与机器 `agent books` 共用。
+
+    返回 (books, ready, state, error)。error:
+      None           成功
+      AUTH_REQUIRED  本地无会话，或页面没能进入作品列表（登录失效/被重定向）
+      NO_BOOKS       页面读取完成但没抓到作品（带 state 供诊断）
+    """
+    if not AUTH_FILE.exists():
+        return [], False, {}, "AUTH_REQUIRED"
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=headless)
+        try:
+            page = await context.new_page()
+            if not await goto_with_login_retry(page, BOOK_MANAGE_URL):
+                return [], False, {}, "AUTH_REQUIRED"
+            await settle_page(page)
+            books, ready, state = await read_book_list(page)
+            await save_auth(context)
+            if not books:
+                return [], ready, state, "NO_BOOKS"
+            return books, ready, state, None
+        finally:
+            await close_browser_safely(browser)
+
+
+# ---------------------------------------------------------------------------
+# 机器接口: agent books / plan / apply（供 ANI skill 调用）
+#
+# 这一组命令只给程序读结果：stdout 始终只有一个 JSON，日志仍在 stderr。
+# 计划阶段只读平台；apply 才真写入，并且必须带 plan 里算出的 planId 确认号。
+# ---------------------------------------------------------------------------
+def _agent_write_json(payload: dict) -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def _agent_normalize_platform(items, drafts, vols, book=None) -> dict:
+    """把页面/接口原始数据压成可比较、可持久化的平台快照。"""
+    chapters = []
+    for it in items or []:
+        raw_title = str(it.get("title") or "")
+        num = chapter_title_num(raw_title)
+        short = _strip_chapter_prefix(raw_title) if raw_title else ""
+        chapters.append({
+            "number": num,
+            "title": short,
+            "titleKey": _title_key(short, num) if num is not None else None,
+            "titleRaw": raw_title,
+            "displayStatus": it.get("display_status"),
+            "unpublished": bool(is_unpublished(it.get("display_status"))),
+            "timerTime": it.get("timer_time"),
+            "pos": item_position(it),
+            "volumeName": it.get("volume_name"),
+        })
+    chapters.sort(key=lambda x: (
+        x["pos"] if isinstance(x["pos"], int) else 10 ** 12,
+        x["number"] if isinstance(x["number"], int) else 10 ** 12,
+        x["titleRaw"],
+    ))
+    norm_drafts = []
+    for d in drafts or []:
+        raw_title = str(d.get("title") or "")
+        num = chapter_title_num(raw_title)
+        short = _strip_chapter_prefix(raw_title) if raw_title else ""
+        norm_drafts.append({
+            "number": num,
+            "title": short,
+            "titleKey": _title_key(short, num) if num is not None else None,
+            "titleRaw": raw_title,
+        })
+    norm_drafts.sort(key=lambda x: (
+        x["number"] if isinstance(x["number"], int) else 10 ** 12,
+        x["titleRaw"],
+    ))
+    norm_vols = []
+    for v in vols or []:
+        norm_vols.append({
+            "id": str(v.get("volume_id") or ""),
+            "name": str(v.get("volume_name") or ""),
+        })
+    snapshot = {"chapters": chapters, "drafts": norm_drafts, "volumes": norm_vols}
+    if book is not None:
+        snapshot["book"] = {"id": str(book.get("id") or ""), "name": str(book.get("name") or "")}
+    return snapshot
+
+
+def _agent_fail_reasons(fail_list) -> dict[int, list[str]]:
+    """把 run_creation_batch 的 [(章节标签, 原因)] 整理成 {章号: [原因]}。"""
+    out: dict[int, list[str]] = {}
+    for label, reason in fail_list or []:
+        num = chapter_title_num(str(label or ""))
+        if num is not None:
+            out.setdefault(num, []).append(str(reason or ""))
+    return out
+
+
+_AGENT_NOT_ATTEMPTED_RE = re.compile(r"未处理|用户取消|前方中止|流程异常中止|页面已失效")
+
+
+def _agent_item_statuses(plan: dict, verification: list | None, verify_error: str | None,
+                         fail_list) -> dict:
+    """按「平台最终事实优先、失败清单补充原因」产出逐章状态。"""
+    fail_reasons = _agent_fail_reasons(fail_list)
+    mode = plan["mode"]
+    rows = []
+    if verification is not None:
+        present = {(x.get("number"), x.get("titleKey")) for x in verification}
+    else:
+        present = set()
+    for item in plan["items"]:
+        num = item["number"]
+        reasons = fail_reasons.get(num) or []
+        if verification is not None and (num, item["titleKey"]) in present:
+            rows.append({"number": num, "title": item["title"], "status": "verified", "error": None})
+            continue
+        if verification is None:
+            if reasons and all(_AGENT_NOT_ATTEMPTED_RE.search(r) for r in reasons):
+                rows.append({"number": num, "title": item["title"], "status": "not_attempted", "error": reasons[0]})
+            elif reasons:
+                rows.append({"number": num, "title": item["title"], "status": "unverified", "error": "已上报失败但无法读取平台最终状态：" + reasons[0]})
+            else:
+                rows.append({"number": num, "title": item["title"], "status": "unverified", "error": "无法读取平台最终状态：" + str(verify_error or "未知错误")})
+            continue
+        if reasons:
+            status = "not_attempted" if all(_AGENT_NOT_ATTEMPTED_RE.search(r) for r in reasons) else "failed"
+            rows.append({"number": num, "title": item["title"], "status": status, "error": reasons[0]})
+        else:
+            label = "草稿箱" if mode == "draft" else "平台章节列表"
+            rows.append({
+                "number": num,
+                "title": item["title"],
+                "status": "failed",
+                "error": f"最终复核：{label}中未找到该章",
+            })
+    counts = {"verified": 0, "failed": 0, "not_attempted": 0, "unverified": 0}
+    for row in rows:
+        counts[row["status"]] += 1
+    total = len(rows)
+    if counts["verified"] == total:
+        status = "completed"
+    elif counts["unverified"] > 0:
+        status = "unverified"
+    elif counts["verified"] > 0:
+        status = "partial"
+    else:
+        status = "failed"
+    return {"status": status, "items": rows, "counts": counts, "total": total}
+
+
+async def _agent_read_platform(page, book_id: str):
+    from fanqie_agent import AgentError, EXIT_NEEDS_AUTHOR
+
+    # 先确认 Book ID 确实在账号作品列表里：不存在时要报 BOOK_NOT_FOUND，
+    # 而不是等章节接口超时后含混地说「读取失败」。
+    if not await goto_with_login_retry(page, BOOK_MANAGE_URL):
+        raise RuntimeError("打不开作品管理页（登录失效或导航未到达）")
+    await settle_page(page)
+    books, ready, state = await read_book_list(page)
+    if not books:
+        raise RuntimeError("作品列表为空或未加载完成：" + describe_book_page(state, books).split("\n")[0])
+    target = next((b for b in books if str(b.get("bookId")) == str(book_id)), None)
+    if target is None:
+        raise AgentError(
+            "BOOK_NOT_FOUND",
+            f"Book ID {book_id} 不在当前账号的作品列表中。请先在番茄作家后台建一本空书，"
+            "再用 fanqie-publish books 核对并 configure 正确的 bookId。",
+            exit_code=EXIT_NEEDS_AUTHOR,
+        )
+    book = {"id": str(book_id), "name": str(target.get("name") or "")}
+    items, _sig, vols = await fetch_chapter_items(page, book_id)
+    drafts, _total = await fetch_draft_list(page, book_id)
+    return _agent_normalize_platform(items, drafts, vols, book=book), items
+
+
+async def agent_books(headless: bool = True) -> dict:
+    from fanqie_agent import AgentError, EXIT_NEEDS_AUTHOR, response
+
+    books, ready, state, error = await fetch_books_info(headless=headless)
+    if error == "AUTH_REQUIRED":
+        raise AgentError(
+            "AUTH_REQUIRED",
+            "未登录或登录状态已失效。请作者在 fanqie-publisher 目录运行 python fanqie_upload.py login 完成一次登录。",
+            exit_code=EXIT_NEEDS_AUTHOR,
+        )
+    if error == "NO_BOOKS":
+        raise AgentError(
+            "BOOKS_UNAVAILABLE",
+            describe_book_page(state, books),
+            exit_code=EXIT_NEEDS_AUTHOR,
+            details={"ready": ready},
+        )
+    normalized = []
+    for b in books:
+        normalized.append({
+            "bookId": str(b.get("bookId") or ""),
+            "name": str(b.get("name") or ""),
+            "chapters": b.get("chapters"),
+            "words": b.get("words"),
+            "status": str(b.get("status") or ""),
+        })
+    return response("agent books", True, books=normalized, count=len(normalized))
+
+
+async def agent_plan(args) -> tuple[dict, int]:
+    from fanqie_agent import (
+        AgentError, EXIT_INPUT, EXIT_NEEDS_AUTHOR, EXIT_OK, build_plan, load_intent,
+        response, write_plan,
+    )
+
+    intent_path = Path(args.intent).expanduser().resolve()
+    plan_out = Path(args.plan_out).expanduser().resolve()
+    intent = load_intent(intent_path)
+    headless = not bool(getattr(args, "show_browser", False))
+
+    if intent["mode"] == "schedule":
+        time_spec = intent["schedule"]["time"]
+        if not validate_times(time_spec):
+            raise AgentError("INVALID_INTENT", f"schedule.time 没有合法的时间点：{time_spec}", exit_code=EXIT_INPUT)
+    if not AUTH_FILE.exists():
+        raise AgentError(
+            "AUTH_REQUIRED",
+            "未登录。请作者在 fanqie-publisher 目录运行 python fanqie_upload.py login 完成一次登录。",
+            exit_code=EXIT_NEEDS_AUTHOR,
+        )
+
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=headless)
+        try:
+            page = await context.new_page()
+            try:
+                platform, raw_items = await _agent_read_platform(page, intent["bookId"])
+            except AgentError:
+                raise
+            except Exception as exc:
+                raise AgentError(
+                    "PLATFORM_READ_FAILED",
+                    f"只读读取平台失败（请检查登录、Book ID、网络或平台页面结构）：{exc}",
+                    exit_code=EXIT_NEEDS_AUTHOR,
+                ) from exc
+            try:
+                await save_auth(context)
+            except Exception:
+                pass
+        finally:
+            await close_browser_safely(browser)
+
+    def schedule_fn(count: int):
+        # 只有 schedule 模式 build_plan 才会调用；复用 keep_ahead 的接排语义。
+        mod = _load_tool_module("keep_ahead")
+        return mod.schedule_after(
+            queue_tail_dt(raw_items), count,
+            intent["schedule"]["time"], intent["schedule"]["perDay"],
+        )
+
+    plan = build_plan(intent, platform, schedule_fn=schedule_fn, intent_path=str(intent_path))
+    write_plan(plan_out, plan, upload_dir=Path(intent["uploadDir"]))
+    ok = plan["status"] != "blocked"
+    payload = response(
+        "agent plan",
+        ok,
+        code=None if ok else "PLAN_BLOCKED",
+        message=plan["summary"],
+        status=plan["status"],
+        planId=plan["planId"],
+        planPath=str(plan_out),
+        createdAt=plan["createdAt"],
+        bookId=plan["bookId"],
+        mode=plan["mode"],
+        useAi=plan["useAi"],
+        itemCount=len(plan["items"]),
+        alreadyOnPlatform=len(plan["alreadyOnPlatform"]),
+        alreadyInDrafts=len(plan["alreadyInDrafts"]),
+        chapterRange=(
+            [plan["items"][0]["number"], plan["items"][-1]["number"]]
+            if plan["items"] else None
+        ),
+        warnings=plan["warnings"],
+        blockingIssues=plan["blockingIssues"],
+    )
+    return payload, (EXIT_OK if ok else EXIT_NEEDS_AUTHOR)
+
+
+async def agent_apply(args) -> tuple[dict, int]:
+    from fanqie_agent import (
+        AgentError, EXIT_INTERNAL, EXIT_NEEDS_AUTHOR, EXIT_OK,
+        EXIT_UNVERIFIED, RESULT_SCHEMA, PlanLock, canonical_json, now_iso,
+        read_plan_file, response, sha256_file, verify_plan, verify_plan_local,
+    )
+
+    plan_path = Path(args.plan).expanduser().resolve()
+    plan = read_plan_file(plan_path)
+    plan = verify_plan(plan, str(getattr(args, "confirm_plan", "") or ""))
+    intent_path_raw = plan.get("intentPath")
+    if intent_path_raw:
+        intent_file = Path(str(intent_path_raw)).expanduser().resolve()
+        if not intent_file.is_file() or sha256_file(intent_file) != plan.get("intentSha256"):
+            raise AgentError(
+                "PLAN_STALE",
+                "计划所依据的 intent 文件已丢失或内容发生变化；旧计划作废，请重新运行 plan。",
+                exit_code=EXIT_NEEDS_AUTHOR,
+            )
+    parsed_by_number = verify_plan_local(plan)
+    headless = not bool(getattr(args, "show_browser", False))
+    mode = plan["mode"]
+    book_id = str(plan["bookId"])
+    items = plan["items"]
+    cfg = load_config()
+    delay = cfg.get("delay_between_chapters", 3)
+    max_retries = cfg.get("max_retries", 2)
+
+    if not AUTH_FILE.exists():
+        raise AgentError(
+            "AUTH_REQUIRED",
+            "未登录。请作者在 fanqie-publisher 目录运行 python fanqie_upload.py login 完成一次登录。",
+            exit_code=EXIT_NEEDS_AUTHOR,
+        )
+
+    with PlanLock(plan_path.with_suffix(".lock")):
+        async with async_playwright() as p:
+            browser, context = await create_context(p, headless=headless)
+            try:
+                page = await context.new_page()
+                try:
+                    current, _raw = await _agent_read_platform(page, book_id)
+                except AgentError:
+                    raise
+                except Exception as exc:
+                    raise AgentError(
+                        "PLATFORM_READ_FAILED",
+                        f"执行前重新读取平台失败，未写入任何章节：{exc}",
+                        exit_code=EXIT_NEEDS_AUTHOR,
+                    ) from exc
+                if canonical_json(current) != canonical_json(plan["platformSnapshot"]):
+                    raise AgentError(
+                        "PLAN_STALE",
+                        "计划生成后平台章节、草稿或分卷已经变化，旧计划作废；请重新运行 plan。",
+                        exit_code=EXIT_NEEDS_AUTHOR,
+                    )
+                if mode == "schedule":
+                    first = items[0]["schedule"]
+                    first_dt = datetime.strptime(
+                        first["date"] + " " + first["time"], "%Y-%m-%d %H:%M")
+                    keep_mod = _load_tool_module("keep_ahead")
+                    if first_dt <= datetime.now() + timedelta(minutes=keep_mod.LEAD_MINUTES):
+                        raise AgentError(
+                            "PLAN_STALE",
+                            "计划中的首个定时槽位已经太近或已过去；请重新运行 plan。",
+                            exit_code=EXIT_NEEDS_AUTHOR,
+                        )
+
+                new_chapter_url = NEW_CHAPTER_URL_TPL.format(book_id=book_id)
+                try:
+                    await page.goto(new_chapter_url)
+                    await wait_for_editor_ready(page)
+                except Exception as exc:
+                    raise AgentError(
+                        "EDITOR_UNAVAILABLE",
+                        f"无法进入新建章节编辑器，未写入任何章节：{exc}",
+                        exit_code=EXIT_NEEDS_AUTHOR,
+                    ) from exc
+
+                parsed = [
+                    (str(item["number"]), item["title"], parsed_by_number[item["number"]]["body"])
+                    for item in items
+                ]
+                directory_chapters = [
+                    (str(ch["number"]), ch["title"], "")
+                    for ch in plan["local"]["chapters"]
+                ]
+                target_volumes = [item.get("volumeTarget") or None for item in items]
+                schedule = None
+                if mode == "schedule":
+                    schedule = [(item["schedule"]["date"], item["schedule"]["time"]) for item in items]
+                success, failed, fail_list = await run_creation_batch(
+                    page, parsed, new_chapter_url,
+                    book_id=book_id,
+                    schedule=schedule,
+                    is_draft=(mode == "draft"),
+                    use_ai=bool(plan["useAi"]),
+                    max_retries=max_retries,
+                    delay=delay,
+                    err_tag_fn=lambda i: f"agent_{items[i]['number']}",
+                    target_volumes=target_volumes,
+                    directory_chapters=directory_chapters,
+                    plain_text=True,
+                )
+                logger.info(f"  agent 批处理汇总: 成功 {success} 失败 {failed}；开始平台最终复核")
+
+                verification = None
+                verify_error = None
+                try:
+                    if mode == "draft":
+                        v_drafts, _v_total = await fetch_draft_list(page, book_id)
+                        verification = _agent_normalize_platform([], v_drafts, [])["drafts"]
+                    else:
+                        v_items, _v_sig, v_vols = await fetch_chapter_items(page, book_id)
+                        verification = _agent_normalize_platform(v_items, [], v_vols)["chapters"]
+                except Exception as exc:
+                    verify_error = str(exc)
+                    logger.warning(f"  agent 最终复核读取平台失败: {exc}")
+                try:
+                    await save_auth(context)
+                except Exception:
+                    pass
+            finally:
+                await close_browser_safely(browser)
+
+    outcome = _agent_item_statuses(plan, verification, verify_error, fail_list)
+    status = outcome["status"]
+    counts = outcome["counts"]
+    total = outcome["total"]
+    if status == "completed":
+        exit_code = EXIT_OK
+        ok = True
+        message = f"已核实：计划中的 {total} 章全部在平台上。"
+        next_action = "done"
+    elif status == "partial":
+        exit_code = EXIT_UNVERIFIED
+        ok = False
+        message = (
+            f"部分完成：已核实 {counts['verified']} 章，失败 {counts['failed']} 章，"
+            f"未尝试 {counts['not_attempted']} 章。不要重放旧计划；请重新 plan，"
+            "平台已存在的章会自动跳过。"
+        )
+        next_action = "replan"
+    elif status == "unverified":
+        exit_code = EXIT_UNVERIFIED
+        ok = False
+        message = "写入流程已结束，但无法从平台最终核实全部章节；不要盲目重试，请重新 plan 或到番茄后台人工核对。"
+        next_action = "replan_or_manual_check"
+    else:
+        exit_code = EXIT_INTERNAL
+        ok = False
+        message = "本批没有任何章节被核实落库；请按失败原因修复后重新 plan。"
+        next_action = "fix_and_replan"
+
+    payload = response(
+        "agent apply",
+        ok,
+        code=None if ok else ("PARTIAL_OR_UNVERIFIED" if exit_code == EXIT_UNVERIFIED else "PUBLISH_FAILED"),
+        message=message,
+        status=status,
+        planId=plan["planId"],
+        bookId=book_id,
+        mode=mode,
+        useAi=bool(plan["useAi"]),
+        items=outcome["items"],
+        counts=counts,
+        total=total,
+        verifyError=verify_error,
+        nextAction=next_action,
+        finishedAt=now_iso(),
+    )
+    payload["schema"] = RESULT_SCHEMA
+    return payload, exit_code
+
+
+async def cmd_agent(args) -> int:
+    from fanqie_agent import AgentError, EXIT_INPUT, EXIT_INTERNAL, response
+
+    sub = getattr(args, "agent_command", None)
+    headless = not bool(getattr(args, "show_browser", False))
+    command_label = f"agent {sub or ''}".strip()
+    try:
+        if sub == "books":
+            payload = await agent_books(headless=headless)
+            code = 0
+        elif sub == "plan":
+            payload, code = await agent_plan(args)
+        elif sub == "apply":
+            payload, code = await agent_apply(args)
+        else:
+            raise AgentError(
+                "INVALID_ARGS",
+                "用法: fanqie_upload.py agent <books|plan|apply> ...",
+                exit_code=EXIT_INPUT,
+            )
+    except AgentError as exc:
+        payload = response(command_label, False, code=exc.code, message=exc.message)
+        if exc.details:
+            payload["details"] = exc.details
+        code = exc.exit_code
+    except Exception as exc:
+        logger.exception("agent command failed")
+        payload = response(command_label, False, code="INTERNAL_ERROR", message=str(exc))
+        code = EXIT_INTERNAL
+    _agent_write_json(payload)
+    return code
 
 
 # ---------------------------------------------------------------------------
 # 命令: upload
 # ---------------------------------------------------------------------------
+async def load_catalog_cli(book_id, *, with_drafts=False, headless=True):
+    async with async_playwright() as p:
+        browser, context = await create_context(p, headless=headless)
+        try:
+            page = await context.new_page()
+            return await read_chapter_catalog(page, book_id, with_drafts=with_drafts)
+        finally:
+            await close_browser_safely(browser)
+
+
+async def cmd_chapters(args):
+    """按全书位置列目录，无需本地章节文件，也不打开编辑器。"""
+    from fanqie_ext import resolve_unique_volume
+
+    if not require_login_cli():
+        return 1
+    try:
+        catalog = await load_catalog_cli(args.book_id)
+        vid = None
+        if args.volume is not None:
+            vid = str(resolve_unique_volume(catalog.volumes, args.volume)["volume_id"])
+        rows = catalog.select(vid, args.search)
+    except Exception as e:
+        logger.error(f"读取平台章节失败：{e}")
+        return 1
+    print(f"作品 {args.book_id}  {catalog.summary()}")
+    for key, label in catalog.volume_labels():
+        if vid is None or key == vid:
+            print(label)
+    if rows:
+        print("全书位置\t章号\t章节标题\t分卷\t状态\t发布/排期时间\t章节 ID")
+        for row in rows:
+            print("\t".join(map(str, catalog_row_values(row))), row["item_id"], sep="\t")
+    elif catalog.rows:
+        print("没有符合条件的章节")
+    return int(catalog.snapshot is None)
+
+
 async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
     if not require_login_cli():
         return
@@ -5449,12 +6458,34 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
         return
     files, parsed = got
 
+    catalog = None
+    auto_continue = getattr(args, "auto_continue", False)
+    skip_existing = getattr(args, "skip_existing", False)
+    if skip_existing or auto_continue:
+        draft_mode = not (publish or schedule_date or auto_continue)
+        try:
+            catalog = await load_catalog_cli(book_id, with_drafts=draft_mode, headless=headless)
+            catalog.require_for_upload(scheduled=bool(schedule_date or auto_continue))
+            if skip_existing:
+                kept, note = filter_existing_chapters(catalog, parsed, is_draft=draft_mode)
+        except Exception as exc:
+            logger.error(f"无法核对已有章节，已停止上传。{exc}")
+            return 1
+    if skip_existing:
+        if note:
+            logger.info(note)
+        if not kept:
+            logger.info(ALL_EXISTING)
+            return
+        files = [files[i] for i in kept]
+        parsed = [parsed[i] for i in kept]
+
     # 自动接续队列: 起始日期和章号范围都由平台队列决定，不用手填。
     # 与 GUI 的「自动接续队列」勾选框对等，共用 tools/keep_ahead 的纯函数。
     schedule = None
-    if getattr(args, "auto_continue", False):
-        parsed, files, schedule = await _auto_continue_plan(
-            book_id, parsed, files, per_day, schedule_time, headless, args)
+    if auto_continue:
+        parsed, files, schedule = _auto_continue_plan(
+            catalog.items, parsed, files, per_day, schedule_time, args)
         if not parsed:
             logger.info("本地章节都已经在平台上了，没有可接续的。")
             return
@@ -5480,7 +6511,7 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
         mode_str = "存草稿"
 
     # 预览文件列表
-    logger.info(f"找到 {len(files)} 个 MD 文件:")
+    logger.info(f"将上传 {len(files)} 个章节文件:")
     logger.info("-" * 60)
     total_words = 0
     for i, (num, title, content) in enumerate(parsed):
@@ -5515,9 +6546,12 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
         # 排期顺序校验（必须在写平台之前）：新章只能追加到全书末尾 ——
         # 排在已排好的章前面，读者会先看到它（2026-10-10 那次续排就是这么
         # 把 5 章排到别人前面的）。
-        if schedule and not getattr(args, "auto_continue", False):
+        if schedule and not auto_continue:
             try:
-                _items, _sig, _vols = await fetch_chapter_items(page, book_id)
+                if catalog is not None:
+                    _items = catalog.items
+                else:
+                    _items, _sig, _vols = await fetch_chapter_items(page, book_id)
             except Exception as e:
                 logger.warning(f"读不到平台队列，跳过排期顺序校验: {e}")
                 _items = None
@@ -5534,12 +6568,15 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
                             f"请把 --schedule 改到 "
                             f"{(_tail + timedelta(days=1)):%Y-%m-%d} 或更晚"
                             "（或用 --auto-continue 让工具自己接在队尾后）。")
+                    await close_browser_safely(browser)
                     return
 
-        # 先验证登录态：打开新建章节页看是否能进入编辑器
-        await page.goto(new_chapter_url)
+        # 开启过滤时执行器会先重读全书，首章原语再进编辑器，避免核对草稿箱
+        # 之前访问新建页面产生空草稿。
         try:
-            await wait_for_editor_ready(page)
+            if catalog is None:
+                await page.goto(new_chapter_url)
+                await wait_for_editor_ready(page)
         except Exception as e:
             # 不止 PWTimeout：dismiss_overlays/evaluate 等可能抛非超时错误，
             # 漏接会让异常逃出 async with、浏览器未 close 即 pw.stop → 收尾挂死
@@ -5566,7 +6603,8 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
             schedule=schedule, is_draft=is_draft, use_ai=use_ai,
             max_retries=max_retries, delay=delay,
             err_tag_fn=lambda i: f"{i}_{files[i].stem}",
-            target_volumes=target_volumes, directory_chapters=directory_chapters)
+            target_volumes=target_volumes, directory_chapters=directory_chapters,
+            expected_catalog=catalog)
 
         await save_auth(context)
         await close_browser_safely(browser)
@@ -5577,6 +6615,8 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
         logger.info(f"  成功: {success}  失败: {failed}")
         log_fail_list(fail_list)
         logger.info("=" * 40)
+        if catalog is not None and failed:
+            return 1
 
 
 # ---------------------------------------------------------------------------
@@ -5584,7 +6624,8 @@ async def cmd_upload(directory: Path, book_id: str, publish: bool, args):
 # ---------------------------------------------------------------------------
 async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content,
                               *, schedule=None, use_ai=False, max_retries=2,
-                              skip_first_goto=False, err_tag=None, target_volume=None):
+                              skip_first_goto=False, err_tag=None, target_volume=None,
+                              plain_text=False):
     """新建并发布单章（schedule=(日期,时间) 走定时发布，否则立即发布）。
 
     与 edit_one_chapter 对称的原语: 一个负责"改已有章"，一个负责"发新章"，
@@ -5607,7 +6648,7 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
             if target_volume:
                 from fanqie_ext import ensure_editor_volume
                 await ensure_editor_volume(page, target_volume)
-            await fill_chapter(page, chapter_num, title, content)
+            await fill_chapter(page, chapter_num, title, content, plain_text=plain_text)
             if schedule:
                 date_str, time_str = schedule
                 await publish_scheduled(page, date_str, time_str, use_ai=use_ai)
@@ -5627,7 +6668,7 @@ async def publish_one_chapter(page, new_chapter_url, chapter_num, title, content
 
 async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
                             *, max_retries=2, skip_first_goto=False, err_tag=None,
-                            target_volume=None):
+                            target_volume=None, plain_text=False):
     """存草稿单章。返回 (是否成功, 草稿ID或None, 最后错误)。
 
     **同一章要连存两次**: 番茄会把连续两次"新建章存草稿"并到同一个草稿槽
@@ -5647,12 +6688,12 @@ async def draft_one_chapter(page, new_chapter_url, chapter_num, title, content,
             if target_volume:
                 from fanqie_ext import ensure_editor_volume
                 await ensure_editor_volume(page, target_volume)
-            await fill_chapter(page, chapter_num, title, content)
+            await fill_chapter(page, chapter_num, title, content, plain_text=plain_text)
             await save_draft(page)
             # 第二次: 占满本章自己的槽（见上）
             await page.goto(new_chapter_url)
             await wait_for_editor_ready(page)
-            await fill_chapter(page, chapter_num, title, content)
+            await fill_chapter(page, chapter_num, title, content, plain_text=plain_text)
             await save_draft(page)
             draft_id = _extract_draft_id(page.url)
             logger.info("  -> 已存草稿")
@@ -6302,8 +7343,7 @@ async def cmd_edit(directory: Path, book_id: str, args):
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-async def _auto_continue_plan(book_id, parsed, files, per_day, pub_time,
-                              headless, args=None):
+def _auto_continue_plan(items, parsed, files, per_day, pub_time, args=None):
     """按平台队列自动决定"发哪几章、从哪一刻起"。返回 (parsed, files, schedule)。
 
     schedule 由 keep_ahead.schedule_after 接着队尾的**时刻**排：先填满队尾那天
@@ -6322,13 +7362,6 @@ async def _auto_continue_plan(book_id, parsed, files, per_day, pub_time,
             num2path[int(num)] = True
         except (TypeError, ValueError):
             pass
-    async with async_playwright() as p:
-        browser, context = await create_context(p, headless=headless)
-        page = await context.new_page()
-        try:
-            items, _sig, _vols = await fetch_chapter_items(page, book_id)
-        finally:
-            await close_browser_safely(browser)
     days_ahead = getattr(args, "days_ahead", None)
     nums, start, _days, tail, gaps = mod.plan_refill(
         items, num2path, all_remaining=days_ahead is None,
@@ -6627,11 +7660,17 @@ def main():
     # books
     sub.add_parser("books", help="列出你的作品及 Book ID")
 
+    chapters = sub.add_parser("chapters", help="只读查看作品的分卷和平台章节列表")
+    chapters.add_argument("--book-id", required=True, help="目标作品 ID")
+    chapters.add_argument("--volume", help="按卷名、卷序号或分卷 ID 筛选")
+    chapters.add_argument("--search", default="", help="按章号或标题关键词查找")
+
     # upload
     up = sub.add_parser("upload", help="批量上传 MD 文件到指定作品")
     up.add_argument("directory", help="MD 文件所在目录")
     up.add_argument("--book-id", required=True, help="目标作品 ID")
     up.add_argument("--publish", action="store_true", help="直接发布 (默认仅存草稿)")
+    up.add_argument("--skip-existing", action="store_true", help=SKIP_EXISTING_HELP)
     up.add_argument("--headless", action="store_true", help="无头模式 (不显示浏览器)")
     up.add_argument(
         "--delay", type=int, default=None, help="章节间等待秒数 (默认 3)"
@@ -6754,11 +7793,13 @@ def main():
     cv.add_argument("--run", action="store_true", help="仅新建第一个缺卷（不加则仅预览）")
     cv.add_argument("--headless", action="store_true", help=_H_HEADLESS)
 
-    # delete-chapters: 按章节号范围倒序批量删除章节
-    dc = sub.add_parser("delete-chapters", help="按章节号范围倒序批量删除平台章节（默认仅预览）")
+    dc = sub.add_parser("delete-chapters", help="按清单倒序批量删除平台章节（默认仅预览）")
     dc.add_argument("--book-id", required=True, help="目标作品 ID")
-    dc.add_argument("--chapters", required=True, metavar="SPEC",
-                    help="要删除的章节号范围，如 96-188 或 180,185-188")
+    selection = dc.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--chapters", metavar="SPEC", help="章节号范围，如 96-188 或 180,185-188")
+    selection.add_argument("--item-ids", help="从 chapters 目录选择的章节 ID，用逗号分隔")
+    selection.add_argument("--all", dest="all_chapters", action="store_true",
+                           help="选择全书（指定 --volume 时只选该卷），实际删除前还须确认")
     dc.add_argument("--volume", help="仅删除指定分卷内的匹配章节（可选，如 第一卷：争命 或 争命）")
     dc.add_argument("--delay", type=float, default=1.2, help="每删一章后的等待秒数（默认 1.2）")
     dc.add_argument("--run", action="store_true", help="真正执行删除（不可恢复；不加则仅预览）")
@@ -6786,6 +7827,21 @@ def main():
                     help="仅预览平台当前末章与下一轮待发章节，不实际发布")
     ls.add_argument("--headless", action="store_true", help=_H_HEADLESS)
 
+    # agent: 给 ANI skill 等自动化调用方的机器接口。stdout 只有一个 JSON，
+    # 不交互确认；plan 只读，apply 必须带 planId 确认号。
+    ag = sub.add_parser("agent", help="机器调用接口（books / plan / apply，stdout 输出 JSON）")
+    ag_sub = ag.add_subparsers(dest="agent_command")
+    ag_books = ag_sub.add_parser("books", help="只读列出作品（JSON）")
+    ag_books.add_argument("--show-browser", action="store_true", help="显示浏览器窗口（排障用）")
+    ag_plan = ag_sub.add_parser("plan", help="按 intent 只读生成发布计划（不写平台）")
+    ag_plan.add_argument("--intent", required=True, help="skill 生成的发布意图 JSON")
+    ag_plan.add_argument("--plan-out", required=True, help="计划输出路径（不得位于上传扫描目录）")
+    ag_plan.add_argument("--show-browser", action="store_true", help="显示浏览器窗口（排障用）")
+    ag_apply = ag_sub.add_parser("apply", help="按已确认的计划真正新建章节")
+    ag_apply.add_argument("--plan", required=True, help="agent plan 生成的计划 JSON")
+    ag_apply.add_argument("--confirm-plan", required=True, help="必须等于计划内的 planId")
+    ag_apply.add_argument("--show-browser", action="store_true", help="显示浏览器窗口（排障用）")
+
     args = parser.parse_args()
     try:
         if args.command in ("local-schedule", "upload"):
@@ -6800,15 +7856,19 @@ def main():
         asyncio.run(cmd_login())
     elif args.command == "books":
         asyncio.run(cmd_books())
+    elif args.command == "chapters":
+        raise SystemExit(asyncio.run(cmd_chapters(args)))
     elif args.command == "upload":
         if getattr(args, "edit", False):
+            if args.skip_existing:
+                parser.error("--skip-existing 只适用于新建章节，不能与 --edit 同时使用")
             if getattr(args, "publish", False) or getattr(args, "schedule", None):
                 parser.error("--edit 不可与 --publish 或 --schedule 同时使用")
             asyncio.run(cmd_edit(args.directory, args.book_id, args))
         else:
-            asyncio.run(
+            raise SystemExit(asyncio.run(
                 cmd_upload(args.directory, args.book_id, args.publish, args)
-            )
+            ))
     elif args.command == "remap":
         _run_tool_cmd("remap", args)
     elif args.command == "audit":
@@ -6827,7 +7887,10 @@ def main():
         except (ValueError, RuntimeError) as exc:
             parser.exit(1, f"{exc}\n")
     elif args.command == "delete-chapters":
-        asyncio.run(cmd_delete_chapters_cli(args))
+        try:
+            asyncio.run(cmd_delete_chapters_cli(args))
+        except (ValueError, RuntimeError) as exc:
+            parser.exit(1, f"{exc}\n")
     elif args.command == "local-schedule":
         try:
             asyncio.run(cmd_local_schedule_cli(args))
@@ -6835,6 +7898,8 @@ def main():
             parser.error(str(exc))
         except RuntimeError as exc:
             parser.exit(1, f"{exc}\n")
+    elif args.command == "agent":
+        raise SystemExit(asyncio.run(cmd_agent(args)))
     else:
         parser.print_help()
 
@@ -6897,22 +7962,50 @@ def volume_result_lines(res):
     return lines
 
 
+def delete_target_label(ch):
+    # 不同卷可以有同号同名章节，确认时必须能对照勾选窗口里的全书位置。
+    volume = ch.get("volume_name") or f"分卷 ID {ch['volume_id']}"
+    return f"位置 {ch['pos']}  ·  {volume}  ·  {ch['title']}"
+
+
+def delete_confirmation(book_name, matched, total):
+    """少量点选逐条列出。大批次保留首尾样例，避免确认窗超出屏幕。"""
+    count = len(matched)
+    scope = "全书全部章节" if count == total else "所选章节"
+    lines = [
+        f"确定要删除「{book_name}」的{scope}（共 {count} 章）吗？",
+        f"将从书尾往前删除，涉及 {len({ch['volume_id'] for ch in matched})} 个分卷。",
+        "",
+    ]
+    if count <= 5:
+        lines.extend(map(delete_target_label, matched))
+    else:
+        lines.extend((delete_target_label(matched[0]), f"……另有 {count - 2} 章……",
+                      delete_target_label(matched[-1])))
+    lines.extend(("", "删除不可恢复，当月打卡字数不计入。删除中间章节后，无法在网页端补回原位。"))
+    return "\n".join(lines)
+
+
 async def cmd_delete_chapters_cli(args):
-    """CLI 子命令: 按章节号范围倒序批量删除平台章节。"""
+    """范围命令保留旧行为。全选和按 ID 选择先预检，再用同一份清单确认。"""
     from fanqie_ext import run_delete_chapters_session
 
     cfg = load_config()
     headless = args.headless or cfg.get("headless", False)
+    by_catalog = args.chapters is None
+    ids = {s.strip() for s in args.item_ids.split(",")} if args.item_ids is not None else None
+    options = dict(volume_name=args.volume, delay=args.delay, headless=headless,
+                   item_ids=ids, all_chapters=args.all_chapters)
     res = await run_delete_chapters_session(
-        args.book_id, args.chapters,
-        volume_name=args.volume, dry_run=(not args.run),
-        delay=args.delay, headless=headless)
+        args.book_id, args.chapters, dry_run=by_catalog or not args.run, **options)
     matched = res["matched"]
+    if not matched:
+        logger.info("没有匹配的章节，未执行删除。")
+        return
     logger.info(f"匹配到 {len(matched)} 章（按倒序处理）:")
-    for ch in matched[:15]:
-        logger.info(f"  - {ch['title']}（卷: {ch['volume_name'] or '默认'}）")
-    if len(matched) > 15:
-        logger.info(f"  … 共 {len(matched)} 章（最小第{matched[-1]['chapter_num']}章 ~ 最大第{matched[0]['chapter_num']}章）")
+    for ch in matched:
+        label = delete_target_label(ch) if by_catalog else f"{ch['title']}（卷: {ch['volume_name'] or '默认'}）"
+        logger.info(f"  - {label}")
     if res.get("preflight_error"):
         logger.error(res["preflight_error"])
         raise SystemExit(1)
@@ -6920,6 +8013,14 @@ async def cmd_delete_chapters_cli(args):
         logger.info("当前为预览模式，未删除任何章节。加 --run 参数可真正执行删除（不可恢复）。")
     else:
         from fanqie_ext import deletion_summary
+        if by_catalog:
+            logger.warning(delete_confirmation(args.book_id, matched, res["total_fetched"]))
+            if input("确认删除？(y/N) ").strip().lower() != "y":
+                logger.info("已取消。")
+                return
+            res = await run_delete_chapters_session(
+                args.book_id, confirmed_items=matched, expected_snapshot=res["snapshot"],
+                confirmed_volume_id=res["target_volume_id"], dry_run=False, **options)
         logger.info(deletion_summary(res))
         for ch, err in res["failed"]:
             logger.error(f"  ✗ {ch['title']}: {err}")

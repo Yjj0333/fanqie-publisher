@@ -382,13 +382,13 @@ def test_issue5_gui_cancellable_and_preserved_cancel_flag() -> None:
         seen_in_cb["res_cancelled"] = res.get("cancelled")
         seen_in_cb["reset_after"] = dummy._cancel_requested
 
-    fg.FanqieGUI._tool_done(dummy, {"success": 1, "failed": 0, "remaining": 5}, None, _cb, remove_log=True)
+    fg.FanqieGUI._tool_done(dummy, {"success": 1, "failed": 0, "remaining": 5}, None, _cb)
     check(
         "_tool_done 在 _set_uploading(False) 清空前保存了取消态",
         seen_in_cb["flag"] is True and seen_in_cb["res_cancelled"] is True and seen_in_cb["reset_after"] is False,
         str(seen_in_cb),
     )
-    check("_tool_done 清理了日志 handler", dummy.log_removed is True)
+    check("_tool_done 后仍能记录下一个操作", dummy.log_removed is False)
 
 
 def test_ui_improvements_preview_vol_and_dropdown() -> None:

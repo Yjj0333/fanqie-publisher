@@ -42,6 +42,9 @@ CAPS = {
     "缺口体检": ("audit", "_on_audit_gaps"),
     "清空草稿箱": ("clean-drafts", "_on_tool_clean_drafts"),
     "自动接续队列": ("--auto-continue", "autocont_var"),
+    "平台章节": ("chapters", "_on_view_platform_chapters"),
+    "跳过已有章节": ("--skip-existing", "skip_existing_var"),
+    "按清单批量删章": ("delete-chapters", "_on_tool_delete_chapters"),
 }
 
 print("== 每个能力都要 CLI + GUI 双入口 ==")
@@ -139,7 +142,7 @@ for _name in ("remap", "keep_ahead", "clean_drafts"):
     check(f"{_name} 有 --self-check", "--self-check" in _opts(str(_path)))
 
 print("== 子命令都能解析 ==")
-for cmd in ("login", "books", "upload", "remap", "audit",
+for cmd in ("login", "books", "chapters", "upload", "delete-chapters", "remap", "audit",
             "clean-drafts", "reschedule"):
     r = subprocess.run(
         [sys.executable, str(ROOT / "fanqie_upload.py"), cmd, "-h"],
