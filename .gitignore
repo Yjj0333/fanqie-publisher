@@ -16,6 +16,21 @@ build/
 venv/
 .venv/
 
+# Rust
+target/
+**/*.rs.bk
+
+# Desktop frontend
+node_modules/
+
+# Tauri generated schemas
+apps/desktop/src-tauri/gen/
+
+# Python client packaging outputs
+packaging/python-client/*.exe
+packaging/python-client/*.spec
+FanqiePublisher_*-setup.exe
+
 # Project
 config.json
 chapters/

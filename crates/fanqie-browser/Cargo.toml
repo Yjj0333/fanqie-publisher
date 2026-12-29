@@ -1,0 +1,18 @@
+[package]
+name = "fanqie-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chromiumoxide.workspace = true
+futures.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+fanqie-core = { path = "../fanqie-core" }
+
+[dev-dependencies]
+tempfile.workspace = true
+url = "2"

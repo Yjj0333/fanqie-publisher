@@ -1,0 +1,20 @@
+[package]
+name = "fanqie-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Fanqie Publisher desktop shell"
+
+[[bin]]
+name = "fanqie-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde.workspace = true
+serde_json.workspace = true
+fanqie-core = { path = "../../../crates/fanqie-core" }
+fanqie-browser = { path = "../../../crates/fanqie-browser" }

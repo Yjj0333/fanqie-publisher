@@ -1,0 +1,20 @@
+[package]
+name = "fanqie-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+regex.workspace = true
+encoding_rs.workspace = true
+serde.workspace = true
+chrono.workspace = true
+unicode-normalization.workspace = true
+unicode-casefold.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

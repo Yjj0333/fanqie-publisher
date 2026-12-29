@@ -1,0 +1,18 @@
+[package]
+name = "fanqie-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fanqie-cli"
+path = "src/main.rs"
+
+[dependencies]
+fanqie-core = { path = "../fanqie-core" }
+fanqie-browser = { path = "../fanqie-browser" }
+clap.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+tempfile.workspace = true
