@@ -63,6 +63,7 @@ print("== 调用点的实参必须能绑上被调函数签名 ==")
 CONTRACTS = [
     (fu.cmd_reschedule_cli, "reschedule_on_manage_page", fu.reschedule_on_manage_page),
     (fu.cmd_upload, "run_creation_batch", fu.run_creation_batch),
+    (fu.agent_apply, "run_creation_batch", fu.run_creation_batch),
     (fu.cmd_edit, "run_edit_batch", fu.run_edit_batch),
     (fu.cmd_upload, "load_local_chapters", fu.load_local_chapters),
     (fu.cmd_edit, "load_local_chapters", fu.load_local_chapters),

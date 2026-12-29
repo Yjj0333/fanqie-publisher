@@ -211,7 +211,7 @@ class SafetyTests(unittest.IsolatedAsyncioTestCase):
         app.cmb_book.current.return_value = 0
         app.books = [{"bookId": "book", "name": "示例"}]
         app.mode_var.get.return_value = "draft"
-        app._filter_by_chapter_num.return_value = ([0], False)
+        app._creation_selection.return_value = ([0], False, "", None, None)
         app.files = [Path("chapters/01_卷一_归途/1.md")]
         app.parsed_chapters = [("1", "启程", "正文")]
         app.auto_vol_var.get.return_value = True

@@ -10,6 +10,7 @@ import asyncio
 import json
 import logging
 import os
+import queue
 import re
 import subprocess
 import unicodedata
@@ -32,6 +33,9 @@ try:
         parse_chapter_spec, filter_by_chapter_spec, parse_time_spec,
         parse_datetime, TIMER_INPUT_FORMATS,
         fetch_chapter_items, audit_chapter_positions, MOVE_WINDOW_H,
+        read_chapter_catalog, catalog_row_values, filter_existing_chapters,
+        delete_target_label, delete_confirmation,
+        SKIP_EXISTING_HELP, ALL_EXISTING,
         AUDIT_CLEAN_LINE, audit_position_counts,
         review_block_headline, review_block_where, AUDIT_SEG_CLEAN,
         schedule_order_warning, review_block_never_passes, order_break_line,
@@ -40,7 +44,7 @@ try:
         queue_state, queue_summary, queue_tail_dt, queue_label_text, rows_to_items,
         schedule_order_conflicts, schedule_repair_plan, slot_timestamp,
         SCHEDULE_ORDER_CLEAN_LINE,
-        wait_book_list_ready, describe_book_page,
+        read_book_list, describe_book_page,
         RENAME_RETRIES, RENAME_BACKOFF_S,
         fetch_draft_list, compress_chapter_nums,
         volume_count,
@@ -54,8 +58,7 @@ try:
         settle_page,
         AUTH_FILE, BOOK_MANAGE_URL, NEW_CHAPTER_URL_TPL,
         CHAPTER_MANAGE_URL_TPL, SCRIPT_DIR, ZONE_URL, CONFIG_FILE, GUI_STATE_FILE,
-        BOOKS_JS,
-        logger, setup_logging, LOG_FILE as UPLOAD_LOG_FILE, get_browser_timeout,
+        logger, setup_logging, OperationFormatter, LOG_FILE as UPLOAD_LOG_FILE, get_browser_timeout,
     )
     from playwright.async_api import async_playwright, TimeoutError as PWTimeout
 except ImportError as e:
@@ -74,7 +77,7 @@ except ImportError as e:
 DEFAULT_CHAPTERS_DIR = SCRIPT_DIR / "chapters"
 
 # --- 新手引导 ---
-GH_URL = "https://github.com/rockbenben/fanqie-publisher"
+GH_URL = "https://github.com/Yjj0333/fanqie-publisher"
 ONBOARD_STEP_NAMES = ["登录", "选作品", "选章节文件夹", "上传/修改"]
 _CIRCLED = ["①", "②", "③", "④"]
 # 引导栏与章节预览抢高度的三个阈值，写在一起，别散落成 900/800/860 三个
@@ -135,8 +138,8 @@ TIP_CREATE_VOL = (
     "不能一次建多个空卷；日常上传推荐直接勾选「自动建卷/切卷」，传到新卷首章时会自动新建）。"
 )
 TIP_DEL_CHAPTERS = (
-    "什么时候用：传错了分卷或需要批量删掉某一段章节（如 96-188）。\n"
-    "会先拉取平台真实章节预览，二次确认后按章号倒序逐章删除（不可恢复）。"
+    "什么时候用：需要删除部分章节、一整卷或全书章节。\n"
+    "从平台目录勾选，预览并确认后从书尾往前删除（不可恢复）。"
 )
 # 四颗维护按钮的悬停提示。每条第一句统一是「什么时候用：」——这是回答
 # 「这四个我该点哪个」的地方。写成常量而不是就地写字符串，是为了能被
@@ -170,6 +173,7 @@ TIP_CLEAN = (
 BOOK_PLACEHOLDER = "点右侧 ↻ 刷新作品列表"
 LOGIN_FIRST_MSG = "还没有登录番茄账号。点顶部「登录 / 新建」，在弹出的浏览器里完成登录。"
 PICK_BOOK_MSG = "点作品行右侧的「↻」刷新列表，再选择要操作的作品。"
+CATALOG_RETRY = "请点「平台章节…」重新读取目录。"
 # 操作模式代号 → 中文名。一份就够：这张表在界面上抄过四遍（模式单选按钮、
 # 预览汇总行、上传确认框、倒计时状态行），改一个忘了另一个，同一个模式在
 # 界面上就会出现两种说法。
@@ -192,11 +196,12 @@ SECTION_HELP = {
             "请在其中登录番茄账号——本地名称只是标签，不是番茄笔名。"
             "登录多个账号后用下拉框切换。",
     "作品与章节": "上面选作品：登录后点「↻」拉取你的作品，选中一部后会自动获取最新发布信息，"
-                  "「📖」可在浏览器里打开该作品的章节管理页。\n"
+                  "「平台章节…」按卷查看最新目录，「📖」在浏览器里打开章节管理页。\n"
                   "下面选章节：指定存放章节的文件夹（含子文件夹），每个 .md 或 .txt（纯文本）"
                   "文件就是一章，按文件名顺序排列（chapter-1 在 chapter-10 之前）。"
                   "「自动处理重名」给本地重名的标题追加章号后缀（番茄不允许同名章节）；"
-                  "「按修改日期筛选」只挑近期改过的章节。",
+                  "「按修改日期筛选」只挑近期改过的章节。勾选「跳过已有章节」后，"
+                  "预览里会列出本次不再上传的章号。",
     "操作模式": "五种操作，按需选一：\n"
                 "· 定时发布（平台定时，通常需作品已签约）：一次性传给番茄并设好未来日期时间，关电脑也会按时发\n"
                 "· 立即发布：上传后马上发布\n"
@@ -254,30 +259,50 @@ if sys.platform == "win32":
 # 日志 Handler — 将 logger 输出写入 GUI 日志面板
 # ---------------------------------------------------------------------------
 class TextHandler(logging.Handler):
-    """将日志消息线程安全地追加到 Tkinter ScrolledText 控件。"""
+    """工作线程只入队。主线程批量写日志，避免持有 logging 锁时跨线程调用 Tk。"""
 
     def __init__(self, widget, root):
         super().__init__()
         self._widget = widget
         self._root = root
+        self._messages = queue.SimpleQueue()
+        self._timer = root.after(100, self._drain)
+        widget.bind("<Destroy>", lambda _: self.close(), add="+")
 
     def emit(self, record):
-        msg = self.format(record)
-        if not msg.endswith("\n"):
-            msg += "\n"
-        try:
-            self._root.after(0, self._append, msg)
-        except tk.TclError:
-            pass
+        self._messages.put(self.format(record).rstrip("\n") + "\n")
 
-    def _append(self, text):
+    def _drain(self):
+        self.flush_pending()
+        if self._timer is not None:
+            self._timer = self._root.after(100, self._drain)
+
+    def flush_pending(self):
+        messages = []
+        try:
+            while True:
+                messages.append(self._messages.get_nowait())
+        except queue.Empty:
+            pass
+        if not messages:
+            return
         try:
             self._widget.configure(state="normal")
-            self._widget.insert(tk.END, text)
+            self._widget.insert(tk.END, "".join(messages))
             self._widget.see(tk.END)
             self._widget.configure(state="disabled")
         except tk.TclError:
             pass
+
+    def close(self):
+        if self._timer is not None:
+            logger.removeHandler(self)
+            try:
+                self._root.after_cancel(self._timer)
+            except tk.TclError:
+                pass
+            self._timer = None
+        super().close()
 
 
 # ---------------------------------------------------------------------------
@@ -344,7 +369,7 @@ class _SharedBrowser:
                 # launch() 失败 = 内核没装或损坏。这个错会以完全相同的
                 # 形式从每个用到浏览器的功能里冒出来，而原先只有登录路径
                 # 做了识别：用户跳过登录直接点「刷新作品列表」，连着看到几次
-                # 英文原文，也不知道该干什么（rockbenben/fanqie-publisher#4）。
+                # 英文原文，也不知道该干什么（上游 issue #4）。
                 # 在这里置一次位，由上层弹一次中文引导 + 一键安装。
                 if looks_like_missing_browser(e):
                     self.missing_browser = True
@@ -521,6 +546,9 @@ class FanqieGUI:
         #           切换作品 → 按需重新获取（缓存仍保留其他作品数据）
         self._last_publish_cache: dict[str, dict] = {}  # bookId -> {date, time}
         self._platform_chapters_cache: dict[str, list] = {}  # "bookId:vol" -> [章节列表]
+        self._catalog = None  # 当前作品全书；与修改模式的单卷缓存分开
+        self._catalog_request = None
+        self._catalog_error = ""
         self._volumes_cache: dict[str, list | None] = {}  # bookId -> list | None(无卷)
         self._matched_edit: list = []  # 修改模式匹配结果
         self._shared = _SharedBrowser()  # 复用的无头浏览器
@@ -618,6 +646,11 @@ class FanqieGUI:
                   background=[("active", CLR_BASE)],
                   foreground=[("selected", CLR_INK)])
         self._install_check_indicator(style)
+        style.configure("Catalog.Treeview", background=CLR_FIELD, fieldbackground=CLR_FIELD,
+                        foreground=CLR_INK, bordercolor=CLR_HAIRLINE, font=(ff, base_sz),
+                        rowheight=tkfont.Font(family=ff, size=base_sz).metrics("linespace") + 7)
+        style.configure("Catalog.Treeview.Heading", font=(ff, 9, "bold"),
+                        background=CLR_BTN_BG, foreground=CLR_INK, padding=(2, 5))
         style.configure("TRadiobutton", background=CLR_BASE, foreground=CLR_INK,
                         font=(ff, base_sz))
         style.map("TRadiobutton",
@@ -736,7 +769,7 @@ class FanqieGUI:
     # UI 构建
     # -----------------------------------------------------------------------
     def _card(self, parent, title, help_key=None, sched=False):
-        """带发丝描边的分区卡片。返回 (卡片外框, 内容区)；把控件塞进内容区。
+        """带发丝描边的分区卡片。返回 (卡片外框, 内容区, 标题栏)。
 
         卡片的上下留白只留够呼吸的量：这些像素是从章节预览的高度里扣的，
         窗口高度下限 680 时预览区只剩一条缝（见 __init__ 里的说明）。
@@ -754,7 +787,7 @@ class FanqieGUI:
             self._add_help(head, help_key)
         body = ttk.Frame(card)
         body.pack(fill="both", expand=True, padx=12, pady=(1, 7))
-        return card, body
+        return card, body, head
 
     def _attach_tooltip(self, widget, text):
         """给控件加悬停提示（图标按钮无文字时用来说明用途）。
@@ -924,7 +957,7 @@ class FanqieGUI:
         right.grid(row=0, column=1, sticky="new", padx=(6, 0))
 
         # --- 作品与章节（两者都在回答「发哪部作品的哪些文件」，合成一张卡）---
-        card, frm = self._card(left, "作品与章节", "作品与章节")
+        card, frm, book_head = self._card(left, "作品与章节", "作品与章节")
         card.pack(fill="x")
         frm_dir = frm  # 章节文件夹各行与作品行同卡
 
@@ -938,6 +971,12 @@ class FanqieGUI:
             command=self._open_chapter_manage)
         self.btn_open_manage.pack(side="right")
         self._attach_tooltip(self.btn_open_manage, "章节管理（在浏览器打开）")
+        self.btn_view_platform_chapters = ttk.Button(
+            row_book, text="平台章节…", width=10, command=self._on_view_platform_chapters)
+        self.btn_view_platform_chapters.pack(side="right", padx=(6, 0))
+        self._attach_tooltip(
+            self.btn_view_platform_chapters,
+            "读取这部作品的最新目录，按卷、章号或标题查找。无需选择本地文件夹。")
         self.btn_books = ttk.Button(
             row_book, text="↻", width=2, style="Icon.TButton",
             command=self._on_refresh_books)
@@ -968,7 +1007,7 @@ class FanqieGUI:
         self._attach_tooltip(btn_opendir, "在文件管理器中打开目录")
         self.btn_reload_chapters = ttk.Button(
             row1, text="↻", width=2, style="Icon.TButton",
-            command=self._reload_chapters)
+            command=lambda: self._reload_chapters(refresh_platform=True))
         self.btn_reload_chapters.pack(side="right", padx=(6, 6))
         self._attach_tooltip(self.btn_reload_chapters, "刷新（重新扫描章节文件夹）")
         # 存成属性：引导栏第 ③ 步的「下一步」按钮要指向它。
@@ -997,14 +1036,23 @@ class FanqieGUI:
         ttk.Checkbutton(
             row_opt, text="按修改日期筛选",
             variable=self.filter_var,
-            command=self._on_filter_toggle).pack(side="left", padx=(16, 0))
-        # 分卷与删章按钮放在「作品与章节」卡片选项行右侧，不挤占底栏进度条宽度预算
+            command=self._on_filter_toggle).pack(side="left", padx=(10, 0))
+        self.skip_existing_var = tk.BooleanVar(value=self._cfg.get("skip_existing") is True)
+        self.chk_skip_existing = ttk.Checkbutton(
+            row_opt, text="跳过已有章节", variable=self.skip_existing_var,
+            command=self._on_skip_existing_toggle)
+        self._attach_tooltip(self.chk_skip_existing, SKIP_EXISTING_HELP)
+        self.skip_existing_var.trace_add("write", lambda *_: self._schedule_config_save())
+        # 2026-12-26 离线实测，1000px 窗口、125% 缩放时选项行只给「新建分卷」
+        # 留了 33px。两个作品级操作放标题栏，给筛选和下方预览留出空间。
         self.btn_del_chapters = ttk.Button(
-            row_opt, text=BTN_DEL_CHAPTERS, command=self._on_tool_delete_chapters)
+            book_head, text=BTN_DEL_CHAPTERS, style="TabAction.TButton",
+            command=self._on_tool_delete_chapters)
         self.btn_del_chapters.pack(side="right", padx=(6, 0))
         self._attach_tooltip(self.btn_del_chapters, TIP_DEL_CHAPTERS)
         self.btn_create_vol = ttk.Button(
-            row_opt, text=BTN_CREATE_VOL, command=self._on_tool_create_volumes)
+            book_head, text=BTN_CREATE_VOL, style="TabAction.TButton",
+            command=self._on_tool_create_volumes)
         self.btn_create_vol.pack(side="right")
         self._attach_tooltip(self.btn_create_vol, TIP_CREATE_VOL)
 
@@ -1042,7 +1090,7 @@ class FanqieGUI:
         self._filter_row = row_filter
 
         # --- 4. 操作模式 ---
-        card, frm_mode = self._card(right, "操作模式", "操作模式")
+        card, frm_mode, _ = self._card(right, "操作模式", "操作模式")
         card.pack(fill="x")
 
         _mode = self._cfg.get("default_mode", "schedule")
@@ -1255,7 +1303,7 @@ class FanqieGUI:
         self.lbl_resched_filter_info.pack(side="left", padx=6)
 
         # --- 4.5 定时执行 ---
-        card, frm_timer = self._card(left, "定时执行", "定时执行", sched=True)
+        card, frm_timer, _ = self._card(left, "定时执行", "定时执行", sched=True)
         card.pack(fill="x", pady=(6, 0))
         row_timer = ttk.Frame(frm_timer)
         row_timer.pack(fill="x")
@@ -1326,6 +1374,8 @@ class FanqieGUI:
             command=self._export_log)
         self._nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
         self._on_tab_changed()
+        self._install_log_handler()
+        logger.info("程序已启动，开始记录本次操作。")
 
         # 所有组件创建完毕，统一设置初始模式的面板可见性
         self._on_mode_change()
@@ -1423,8 +1473,24 @@ class FanqieGUI:
         """
         self._last_publish_cache.clear()
         self._platform_chapters_cache.clear()
+        self._fetch_gen += 1
+        self._catalog = self._catalog_request = None
+        self._catalog_error = ""
         if scope == "all":
             self._volumes_cache.clear()
+
+    def _reset_account_books(self):
+        # 切账号后刷新作品可能失败。不能把上一个账号的目录留在界面供新会话选择。
+        self._invalidate_caches()
+        self.books = []
+        self.cmb_book["values"] = []
+        self.cmb_book.set(BOOK_PLACEHOLDER)
+        self._hide_volumes()
+        self._matched_edit = []
+        self.lbl_last_publish.configure(text="请先刷新作品列表", foreground=CLR_INK_SOFT)
+        self._set_preview(PICK_BOOK_MSG)
+        self._show_progress_total(0)
+        self._update_guidance()
 
     # -----------------------------------------------------------------------
     # UI 辅助
@@ -1911,9 +1977,7 @@ class FanqieGUI:
         self._save_gui_state()
         self._refresh_auth_status()
 
-        # 切换账号: 清除全部缓存
-        self._invalidate_caches("all")
-        self._hide_volumes()
+        self._reset_account_books()
 
         # 刷新共享浏览器 + 作品列表
         self._log(f"已切换到账号: {name}")
@@ -1922,6 +1986,7 @@ class FanqieGUI:
 
     def _on_mode_change(self):
         mode = self.mode_var.get()
+        logger.info("操作模式：%s", MODE_LABELS[mode])
 
         # --- 1. 先隐藏所有可选组件 ---
         self.sched_frame.pack_forget()
@@ -1936,6 +2001,7 @@ class FanqieGUI:
         self.chk_use_ai.pack_forget()
         self.chk_headless.pack_forget()
         self.chk_autocont.pack_forget()
+        self.chk_skip_existing.pack_forget()
         for _w in ("lbl_days_ahead", "ent_days_ahead", "lbl_days_ahead_unit"):
             getattr(self, _w).pack_forget()
         self._row_opts.pack_forget()
@@ -1964,6 +2030,8 @@ class FanqieGUI:
         if mode in ("schedule", "reschedule"):
             self.sched_frame.pack(fill="x", padx=6, pady=2)
         self._resched_filter_row.pack(fill="x", padx=6, pady=(0, 2))
+        if mode not in ("edit", "reschedule"):
+            self.chk_skip_existing.pack(side="left", padx=(10, 0))
         if mode in ("schedule", "publish", "edit"):
             self.chk_use_ai.pack(side="left", padx=6)
         if mode == "schedule":
@@ -1995,6 +2063,7 @@ class FanqieGUI:
 
         # --- 4. 模式特有逻辑 ---
         if mode in ("edit", "reschedule"):
+            self._fetch_gen += 1
             self._fetch_platform_chapters_for_edit()
             self._refresh_preview()
             self._schedule_config_save()
@@ -2007,26 +2076,25 @@ class FanqieGUI:
         self._schedule_config_save()
 
     def _install_log_handler(self):
-        """安装 GUI 日志 handler, 将 logger 输出显示到日志面板。"""
+        """从窗口初始化到关闭始终接收日志。刷新、筛选、预检都发生在上传之前。"""
         if self._log_handler is not None:
             return
+        logger.setLevel(logging.INFO)
         handler = TextHandler(self.txt_log, self.root)
-        handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
+        handler.setFormatter(OperationFormatter(
+            "%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
         logger.addHandler(handler)
         self._log_handler = handler
 
     def _remove_log_handler(self):
         """移除 GUI 日志 handler。"""
         if self._log_handler is not None:
-            logger.removeHandler(self._log_handler)
+            self._log_handler.close()
             self._log_handler = None
 
     def _log(self, msg):
-        """写入 GUI 日志面板（仅 GUI 内部消息用, 不经过 logger）。"""
-        self.txt_log.configure(state="normal")
-        self.txt_log.insert(tk.END, msg + "\n")
-        self.txt_log.see(tk.END)
-        self.txt_log.configure(state="disabled")
+        """同一条操作记录同时进入运行日志和滚动文件。"""
+        logger.info("%s", msg)
 
     def _set_preview(self, text, *, tail=False):
         if self._tool_streaming:
@@ -2072,6 +2140,8 @@ class FanqieGUI:
         同一份格式定义）。认不出就只当普通日志行。
         """
         self._append_preview(line)
+        if line.strip():
+            logger.info("[工具] %s", line.rstrip())
         if step_rx is None:
             return
         m = step_rx.search(line)
@@ -2080,6 +2150,7 @@ class FanqieGUI:
 
     def _export_log(self):
         """导出运行日志到文件。"""
+        self._log_handler.flush_pending()
         content = self.txt_log.get("1.0", tk.END).strip()
         if not content:
             messagebox.showinfo("日志为空", "运行日志还没有内容，执行一次操作后再导出。")
@@ -2091,8 +2162,13 @@ class FanqieGUI:
             initialfile=f"fanqie_log_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
         )
         if fp:
-            Path(fp).write_text(content, encoding="utf-8")
-            self._log(f"日志已导出: {fp}")
+            try:
+                Path(fp).write_text(content, encoding="utf-8")
+                self._log(f"日志已导出: {fp}")
+            except OSError as exc:
+                self._notify("error", "导出日志失败", str(exc))
+        else:
+            logger.info("已取消导出日志。")
 
     # -----------------------------------------------------------------------
     # 配置持久化
@@ -2177,6 +2253,8 @@ class FanqieGUI:
             self._cfg["auto_continue"] = self.autocont_var.get()
         if hasattr(self, "auto_vol_var"):
             self._cfg["auto_volume"] = self.auto_vol_var.get()
+        if hasattr(self, "skip_existing_var"):
+            self._cfg["skip_existing"] = self.skip_existing_var.get()
         if hasattr(self, "timer_daily_var"):
             self._cfg["timer_daily_loop"] = self.timer_daily_var.get()
         if hasattr(self, "timer_batch_var"):
@@ -2282,7 +2360,8 @@ class FanqieGUI:
         # 正在发的那一批和下一批的来源就不一致了（而且引导栏第 ③ 步的
         # 「下一步」按钮正指向「选择文件夹」，不锁它就会出现
         # 「引导栏说能点、点了就把目录换了」）。
-        for _b in ("btn_browse_dir", "btn_reload_chapters"):
+        for _b in ("btn_browse_dir", "btn_reload_chapters", "btn_view_platform_chapters",
+                   "chk_skip_existing"):
             if hasattr(self, _b):
                 getattr(self, _b).configure(state=ctrl_state)
         # 检查缺口按钮：任务进行中禁用（避免同开第二个浏览器、并发写 AUTH_FILE）
@@ -2304,13 +2383,226 @@ class FanqieGUI:
     def _open_chapter_manage(self):
         idx = self.cmb_book.current()
         if idx < 0 or not self.books:
-            messagebox.showwarning("未选择作品",
-                                   "先在「作品与章节」里选择一部作品，"
-                                   "才能打开它的章节管理页。")
+            self._notify("warning", "未选择作品", "先在「作品与章节」里选择一部作品，"
+                         "才能打开它的章节管理页。")
             return
         book_id = self.books[idx]["bookId"]
+        logger.info("打开「%s」的章节管理页。", self._book_name(book_id))
         url = CHAPTER_MANAGE_URL_TPL.format(book_id=book_id)
         webbrowser.open(url)
+
+    def _on_view_platform_chapters(self):
+        """只读查看，无需本地目录，也不改变编辑模式选中的卷。"""
+        book_id = self._tool_precheck()
+        if book_id:
+            self._fetch_last_publish(book_id, show_list=True, suggest_date=False)
+
+    def _show_platform_chapters(self, catalog, *, delete=False):
+        book_name = self._book_name(self._current_book_id())
+        operation = "批量删章" if delete else "平台章节"
+        logger.info("[%s] 打开「%s」，%s。", operation, book_name, catalog.summary())
+        gen = self._fetch_gen
+        dlg = tk.Toplevel(self.root)
+        dlg.title("批量删除章节" if delete else f"平台章节列表 — {book_name}")
+        dlg.transient(self.root)
+        dlg.geometry("1040x620")
+        dlg.minsize(680, 380)
+
+        def close_catalog(*_):
+            if delete:
+                logger.info("[批量删章] 已取消选择，未提交删除。")
+            else:
+                logger.info("[平台章节] 已关闭目录。")
+            dlg.destroy()
+
+        # 关闭按钮、窗口右上角和 Esc 都是取消，转入预检的 destroy 则不是。
+        dlg.protocol("WM_DELETE_WINDOW", close_catalog)
+        dlg.bind("<Escape>", close_catalog)
+        wrap = ttk.Frame(dlg, padding=12)
+        wrap.pack(fill="both", expand=True)
+        ttk.Label(wrap, text=f"{book_name}  ·  {catalog.summary()}",
+                  foreground=CLR_WARN if catalog.snapshot is None else CLR_INK,
+                  font=(self._ff, 11, "bold"), wraplength=640).pack(anchor="w")
+        bar = ttk.Frame(wrap)
+        bar.pack(fill="x", pady=8)
+        options = [(None, "全部分卷"), *catalog.volume_labels()]
+        cmb_del_vol = ttk.Combobox(bar, state="readonly", width=28,
+                                   values=[name for _, name in options])
+        cmb_del_vol.current(0)
+        cmb_del_vol.pack(side="left")
+        ttk.Label(bar, text="章号或标题").pack(side="left", padx=(12, 6))
+        search = tk.StringVar(dlg)
+        entry = ttk.Entry(bar, textvariable=search)
+        entry.pack(side="left", fill="x", expand=True)
+        # 「清除」容易被理解成清除已选章节；这里仅清空筛选条件，不会提交删除。
+        # 2026-12-27 两份实测日志都在全选后只出现「清除搜索」日志，随后用户以为界面卡住。
+        ttk.Button(bar, text="清空搜索", width=9, command=lambda: search.set("")).pack(
+            side="left", padx=(6, 0))
+
+        selected = set()
+        visible = {}
+        only_selected = tk.BooleanVar(dlg, value=False)
+        if delete:
+            actions = ttk.Frame(wrap)
+            actions.pack(fill="x", pady=(0, 8))
+            select_all = ttk.Button(actions, width=14, command=lambda: change_selection(True))
+            select_all.pack(side="left")
+            ttk.Button(actions, width=12, text="清空已选章节",
+                       command=lambda: change_selection(False)).pack(side="left", padx=6)
+            ttk.Checkbutton(actions, text="只看已选", variable=only_selected,
+                            command=lambda: review_selection()).pack(side="left")
+            ttk.Label(actions, text="点行勾选，删除不可恢复", foreground=CLR_WARN).pack(side="right")
+
+        footer = ttk.Frame(wrap)
+        footer.pack(side="bottom", fill="x", pady=(8, 0))
+        result = ttk.Label(footer, foreground=CLR_INK_SOFT)
+        result.pack(side="left")
+        if delete:
+            preview = ttk.Button(footer, text="预览所选章节", state="disabled",
+                                 command=lambda: start_preview())
+            preview.pack(side="right", padx=(8, 0))
+        ttk.Button(footer, text="取消" if delete else "关闭", width=10,
+                   command=close_catalog).pack(side="right")
+
+        table = ttk.Frame(wrap)
+        table.pack(fill="both", expand=True)
+        table.columnconfigure(0, weight=1)
+        table.rowconfigure(0, weight=1)
+        headings = (("pos", "全书位置", 80), ("number", "章号", 78),
+                    ("title", "章节标题", 280), ("volume", "分卷", 178),
+                    ("status", "状态", 112), ("time", "发布/排期时间", 150))
+        if delete:
+            headings = (("check", "选择", 54),) + headings
+        tree = ttk.Treeview(table, columns=[c[0] for c in headings], show="headings",
+                            style="Catalog.Treeview",
+                            selectmode="none" if delete else "browse")
+        tree.tag_configure("checked", background="#FBEAE6", foreground=CLR_TOMATO_D)
+        for key, label, width in headings:
+            tree.heading(key, text=label)
+            tree.column(key, width=width, minwidth=width,
+                        stretch=key in ("title", "volume"),
+                        anchor="w" if key in ("title", "volume") else "center")
+        ybar = ttk.Scrollbar(table, orient="vertical", command=tree.yview)
+        xbar = ttk.Scrollbar(table, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+
+        def show_counts():
+            label = f"显示 {len(visible)} 章" if visible else "没有符合条件的章节"
+            if delete:
+                label += f"  ·  已选 {len(selected)} 章" if selected else "  ·  尚未选择"
+                hidden = len(selected.difference(visible))
+                if hidden:
+                    label += f"（含筛选外 {hidden} 章）"
+                preview.configure(state="normal" if selected else "disabled")
+            result.configure(text=label)
+
+        def render(*_):
+            vid = options[cmb_del_vol.current()][0]
+            rows = catalog.select(vid, search.get())
+            visible.clear()
+            tree.delete(*tree.get_children())
+            for row in rows:
+                key = row["item_id"] if delete else str(row["rowIndex"])
+                checked = key in selected
+                if only_selected.get() and not checked:
+                    continue
+                visible[key] = row
+                prefix = (("☑" if checked else "☐"),) if delete else ()
+                tree.insert("", "end", iid=key, values=prefix + catalog_row_values(row),
+                            tags=("checked",) if checked else ())
+            if delete:
+                label = "全选本卷" if vid else "全选全书"
+                if search.get().strip() or only_selected.get():
+                    label = "全选当前列表"
+                select_all.configure(text=label, state="normal" if visible else "disabled")
+            show_counts()
+
+        def review_selection():
+            logger.info("[批量删章] %s，已选 %d 章。", "只看已选" if only_selected.get()
+                        else "显示全部", len(selected))
+            if only_selected.get():
+                cmb_del_vol.current(0)
+                search.set("")
+            else:
+                render()
+
+        def change_selection(all_visible):
+            if all_visible:
+                selected.update(visible)
+            else:
+                selected.clear()
+                only_selected.set(False)
+            logger.info("[批量删章] %s，已选 %d 章。", select_all.cget("text") if all_visible
+                        else "清空选择", len(selected))
+            render()
+
+        def toggle(key):
+            if key not in visible:
+                return
+            tree.focus_set()
+            tree.focus(key)
+            selected.symmetric_difference_update((key,))
+            checked = key in selected
+            logger.info("[批量删章] %s全书位置 %s，已选 %d 章。",
+                        "选中" if checked else "取消选中", visible[key]["pos"], len(selected))
+            if not checked and only_selected.get():
+                tree.delete(key)
+                visible.pop(key)
+            else:
+                tree.set(key, "check", "☑" if checked else "☐")
+                tree.item(key, tags=("checked",) if checked else ())
+            show_counts()
+            return "break"
+
+        def start_preview():
+            if not selected:
+                return
+            dlg.destroy()
+            if gen != self._fetch_gen:
+                self._notify("warning", "目录已更新", "请重新打开「批量删章…」核对最新目录。")
+                return
+            self._preview_delete_chapters(catalog, selected)
+
+        if delete:
+            tree.bind("<Button-1>", lambda event: toggle(tree.identify_row(event.y))
+                      if tree.identify_region(event.x, event.y) == "cell" else None)
+            tree.bind("<space>", lambda _: toggle(tree.focus()))
+        def switch_volume(_):
+            render()
+            logger.info("[%s] %s，当前显示 %d 章。", operation, cmb_del_vol.get(), len(visible))
+
+        cmb_del_vol.bind("<<ComboboxSelected>>", switch_volume)
+        # 搜索时仍然逐字刷新列表，只记录停下来的那次结果，避免写入半截书稿或标题。
+        search_timer = None
+
+        def log_search():
+            nonlocal search_timer
+            search_timer = None
+            logger.info("[%s] %s，显示 %d 章。", operation,
+                        "搜索章节" if search.get().strip() else "清除搜索", len(visible))
+
+        def filter_catalog(*_):
+            nonlocal search_timer
+            render()
+            if search_timer is not None:
+                dlg.after_cancel(search_timer)
+            search_timer = dlg.after(400, log_search)
+
+        def finish_search(event):
+            if event.widget is dlg and search_timer is not None:
+                dlg.after_cancel(search_timer)
+                log_search()
+
+        dlg.bind("<Destroy>", finish_search, add="+")
+        search.trace_add("write", filter_catalog)
+        render()
+        self._place_over_parent(dlg)
+        if delete:
+            dlg.grab_set()
+        entry.focus_set()
 
     # -----------------------------------------------------------------------
     # 作品切换 → 获取上次发布时间
@@ -2324,6 +2616,10 @@ class FanqieGUI:
             return
 
         book_id = self.books[idx]["bookId"]
+        # 2026-12-26 实测，作品卡写着「暂未发布章节」「0 章」，章节管理仍有
+        # 156 章待发布。卡片数字只用于解释界面，不能拿来判断是否需要上传。
+        logger.info("当前作品：%s（%s）。作品卡显示 %s 章，已有章节以章节管理目录为准。",
+                    self._book_name(book_id), book_id, self.books[idx].get("chapters", "未知"))
 
         # 换书后徽标要重算：卡队列是「这本书的这一章卡住了」，位置和章号
         # 只对那本书有意义，上一本的 ⚠ 不该跟过来（见 _audit_badge）。
@@ -2349,64 +2645,102 @@ class FanqieGUI:
         else:
             self._hide_volumes()
 
-        # 需要整份平台章节表的模式走章节表抓取（它顺带带回队尾时刻）；
-        # 其余模式只看首页拿「队列排到哪天」
-        if self._needs_chapter_list():
-            if self.mode_var.get() in ("edit", "reschedule"):
-                self._set_upload_btn(state="disabled")
+        if self._needs_chapter_list() and self.mode_var.get() in ("edit", "reschedule"):
+            self._set_upload_btn(state="disabled")
             self._fetch_platform_chapters_for_edit()
-        elif book_id in self._last_publish_cache:
-            # 有缓存直接用（_apply_last_publish 会通过 date_var trace 触发预览刷新）
-            self._apply_last_publish(self._last_publish_cache[book_id])
-        elif AUTH_FILE.exists():
+        else:
+            # 新建类只认全书目录。编辑模式可能只取到当前卷，不能复用它的缓存。
             self._fetch_last_publish(book_id)
-
         self._refresh_preview()
 
-    def _fetch_last_publish(self, book_id):
-        """后台重取「队列排到哪天」（走章节列表接口，一次拿全书）。
-
-        两个调用时机: 选作品时，以及**发完一批之后**。后者很容易漏:
-        上传结束会 _invalidate_caches("chapters") 把缓存清掉，标签上那个日期
-        也就跟着作废——刚把队列往后推了一截，界面上还写着推之前的日期，
-        下一批照它填就插队了。发完一批后两条分支都会重拉（见 _upload_done）：
-        要整份平台章节表的模式重拉章节表，其余模式重拉队尾。
-
-        2026-10-31 改：过去只扫章节管理页**首页**的十几行，按「最大时刻」取
-        一行 —— 几千章的书，首页那点数据跟真实队尾毫无关系（实测：标签写着
-        第5191章，平台实际有5196章，而末章第5196章排在更早的时刻）。
-        现在走 chapter_list 接口一次拿全书（实测 5196 章约 1 秒），队尾、末章、
-        排期倒挂一次算齐。
-        """
+    def _fetch_last_publish(self, book_id, *, show_list=False, delete=False, suggest_date=True):
+        """选作品、预览筛选和打开目录都只读全书；查看目录不重置手填日期。"""
         if not AUTH_FILE.exists():
             return
-        self.lbl_last_publish.configure(
-            text="正在获取发布信息…", foreground=CLR_INK_SOFT)  # noqa
-
+        mode = self.mode_var.get()
+        editing = mode in ("edit", "reschedule")
+        with_drafts = mode == "draft" and self.skip_existing_var.get()
         gen = self._fetch_gen
-        volumes_known = book_id in self._volumes_cache
+        request = object()
+        self._catalog_request = request
+        if not editing:
+            self._catalog = None
+            self._catalog_error = ""
+            # 平台目录是筛选输入，不是“章节预览”内容。保留该面板里的本地待导入章清单。
+            self.lbl_last_publish.configure(
+                text="正在读取平台章节和草稿箱…" if with_drafts else "正在读取平台分卷与章节…",
+                foreground=CLR_INK_SOFT)
+            self._refresh_preview()
+        operation = "批量删章" if delete else ("平台章节" if show_list else "上传预览")
+        logger.info("[%s] 正在读取作品 %s 的分卷与章节%s。", operation, book_id,
+                    "和草稿箱" if with_drafts else "")
+
+        def finish(catalog, error):
+            # 同一本书连续点刷新，或换账号再切回来，光比较 book_id 不够。
+            if self._catalog_request is not request:
+                logger.info("[%s] 已有更新的请求，忽略旧目录。", operation)
+                return
+            self._catalog_request = None
+            if gen != self._fetch_gen or self._current_book_id() != book_id:
+                logger.info("[%s] 作品或模式已切换，忽略旧目录。", operation)
+                return
+            if error:
+                self._catalog = None
+                self._catalog_error = error
+                self._last_publish_cache.pop(book_id, None)
+                self.lbl_last_publish.configure(
+                    text="读取平台章节失败。" + CATALOG_RETRY, foreground=CLR_WARN)
+                if not editing and not show_list:
+                    self._refresh_creation_preview_after_catalog(book_id)
+                    logger.error("[%s] 读取平台章节失败：%s", operation, error)
+                    return
+            if error and not (show_list and not self.uploading):
+                logger.error("[%s] 读取平台章节失败：%s", operation, error)
+            if not editing:
+                self._catalog = catalog
+                self._catalog_error = error
+                if catalog is None:
+                    self._last_publish_cache.pop(book_id, None)
+                    self.lbl_last_publish.configure(
+                        text="读取平台章节失败。" + CATALOG_RETRY, foreground=CLR_WARN)
+                elif catalog.queue_info is None:
+                    # 缺卷时仍能查阅已取回的行，不能用其中的末章覆盖起始日期。
+                    self._last_publish_cache.pop(book_id, None)
+                    self.lbl_last_publish.configure(
+                        text="平台目录核验异常，详情见运行日志", foreground=CLR_WARN)
+                    if catalog.queue_error:
+                        logger.warning("%s", catalog.queue_error)
+                else:
+                    info = catalog.queue_info
+                    self._last_publish_cache[book_id] = info
+                    if info.get("date"):
+                        self._apply_last_publish(info, suggest_date=suggest_date)
+                    else:
+                        # 没有待发布章的作品也可能有几百章正文。
+                        self.lbl_last_publish.configure(text=catalog.summary(), foreground=CLR_INK_SOFT)
+                # 发布/草稿模式的平台目录只作为过滤输入，不替换本地导入预览。
+                self._refresh_creation_preview_after_catalog(book_id)
+            else:
+                self._refresh_preview()
+            if show_list and not self.uploading:
+                if error:
+                    self._notify("error", "读取平台章节失败", f"[{operation}] {error}")
+                elif delete and catalog.snapshot is None:
+                    self._notify("warning", "无法核对待删章节", catalog.summary())
+                else:
+                    self._show_platform_chapters(catalog, delete=delete)
 
         async def task():
             page = None
             try:
                 ctx = await self._ensure_browser()
                 page = await ctx.new_page()
-                if self._fetch_gen != gen:
+                if self._catalog_request is not request:
                     return
-                items, _sig, _vols = await fetch_chapter_items(page, book_id)
-                if self._fetch_gen != gen:
-                    return
-                # 卷名仍用 DOM 那份（select_volume 是按下拉里的文字匹配的，
-                # 用接口返回的 volume_name 万一对不上就切不了卷）。
-                if not volumes_known:
-                    vol_info = await detect_volumes(page)
-                    self._after(0, self._volumes_detected, book_id, vol_info)
-                self._after(0, self._last_publish_fetched, book_id,
-                            queue_summary(queue_state(items)))
-            except Exception:
-                if self._fetch_gen == gen:
-                    self._after(
-                        0, self._last_publish_fetched, book_id, None)
+                catalog = await read_chapter_catalog(page, book_id, with_drafts=with_drafts)
+                self._after(0, finish, catalog, "")
+            except Exception as exc:
+                self._after(0, finish, None, str(exc) or type(exc).__name__)
             finally:
                 if page:
                     try:
@@ -2416,23 +2750,76 @@ class FanqieGUI:
 
         self.worker.submit(task())
 
+    def _creation_catalog(self):
+        """查不到、未完成、有效的空书是三种不同的结果。"""
+        catalog = self._catalog
+        if catalog is None or catalog.book_id != str(self._current_book_id()):
+            return None
+        if (self.mode_var.get() == "draft" and self.skip_existing_var.get()
+                and catalog.drafts is None and not catalog.draft_error):
+            return None
+        return catalog
 
-    def _last_publish_fetched(self, book_id, result):
-        """后台获取完成，更新缓存和 UI。"""
-        # 检查当前选中的作品是否仍匹配
-        idx = self.cmb_book.current()
-        current_id = self.books[idx]["bookId"] if idx >= 0 and self.books else None
-        if current_id != book_id:
-            return  # 用户已切换作品，丢弃过期结果
+    def _on_skip_existing_toggle(self):
+        logger.info("跳过已有章节：%s。", "已开启" if self.skip_existing_var.get() else "已关闭")
+        if self.skip_existing_var.get():
+            book_id = self._current_book_id()
+            if book_id and (self.mode_var.get() == "draft" or
+                            (self._catalog is not None and self._catalog.snapshot is None)):
+                self._fetch_last_publish(book_id, suggest_date=False)
+            else:
+                self._ensure_platform_chapters()
+        self._refresh_preview()
 
-        if result:
-            self._last_publish_cache[book_id] = result
-            self._apply_last_publish(result)
-        else:
-            # 读不到 ≠ 平台没有记录。宁可说「读不到」，也不能显示一个猜的
-            # 日期（那会让用户照着一个错的起点排章）。
-            self.lbl_last_publish.configure(
-                text="读不到平台队列（重新选择作品可重试）", foreground=CLR_INK_SOFT)
+    def _reset_chapter_range_filter_after_delete(self):
+        """批量删章成功后清掉旧的章节号筛选范围，避免它继续作用在新目录上。
+
+        2026-12-27 01:30 实测日志：删完平台 156 章后目录已为 0 章，但之前补传
+        留下的「按章节号筛选 ≥129」仍保存在配置里。预览继续只取本地 129-160，
+        于是连续发布校验报「应接着发布第 1 章，当前却是第 129 章」。平台目录
+        已变，旧的筛选范围不能继续充当“待补发清单”；删除有实际结果时清空
+        范围，回到从本地第 1 章起的完整待导入清单（是否已有章仍由目录核对）。
+        """
+        try:
+            old_on = bool(self.resched_filter_var.get())
+            old_op = self.resched_filter_op_var.get()
+            old_num = self.resched_filter_num_var.get().strip()
+        except (AttributeError, tk.TclError):
+            return False
+        if not old_on and old_op == "≥" and old_num in ("", "1"):
+            return False
+        self.resched_filter_var.set(False)
+        self.resched_filter_op_var.set("≥")
+        self.resched_filter_num_var.set("1")
+        cfg = getattr(self, "_cfg", None)
+        if isinstance(cfg, dict):
+            cfg["resched_filter_on"] = False
+            cfg["resched_filter_op"] = "≥"
+            cfg["resched_filter_num"] = "1"
+        self._set_resched_filter_info("")
+        logger.info("[批量删章] 已清除原章节号筛选范围（%s %s），恢复完整本地待导入清单。",
+                    old_op, old_num or "空")
+        return True
+
+    def _finish_delete_chapters(self, book_id, out):
+        from fanqie_ext import deletion_summary
+
+        cancelled = self._last_tool_cancelled or out.get("cancelled")
+        status = "已取消" if cancelled else ("已中止" if out.get("stop_reason") else "已结束")
+        warn = out.get("stop_reason") or out.get("failed") or out.get("unconfirmed")
+        if out.get("deleted") and self._current_book_id() == book_id:
+            self._reset_chapter_range_filter_after_delete()
+        self._on_book_changed()
+        self._notify("warning" if warn else "info", f"批量删章{status}",
+                     deletion_summary(out) + "\n详细记录见下方「运行日志」。")
+        # _on_book_changed 只刷新目录和筛选输入；恢复本地待导入预览。
+        self._refresh_preview()
+
+    def _refresh_creation_preview_after_catalog(self, book_id):
+        """目录读取完成时重算本地待导入预览；读取中的提示不能留在预览区。"""
+        if self._current_book_id() != book_id or self.mode_var.get() in ("edit", "reschedule"):
+            return
+        self._refresh_preview()
 
     @staticmethod
     def _last_published(chapters):
@@ -2467,7 +2854,7 @@ class FanqieGUI:
         except ValueError:
             return None
 
-    def _apply_last_publish(self, info, label="队列排到"):
+    def _apply_last_publish(self, info, label="队列排到", *, suggest_date=True):
         """将「队列排到哪天」显示到 UI 并自动建议次日为起始日期。
 
         时间和章号是**两个不同的数**，分开报：
@@ -2498,6 +2885,8 @@ class FanqieGUI:
             text=text, foreground=CLR_WARN if broken else CLR_SCHED_TX)
 
         # 自动建议: 起始日期 = 队尾日期 + 1 天
+        if not suggest_date:
+            return
         try:
             last_dt = datetime.strptime(date_str, "%Y-%m-%d")
             next_dt = last_dt + timedelta(days=1)
@@ -2554,6 +2943,7 @@ class FanqieGUI:
 
     def _on_volume_changed(self):
         """用户切换了卷选择。"""
+        logger.info("切换分卷：%s", self.volume_var.get())
         idx = self.cmb_book.current()
         if idx < 0 or not self.books:
             return
@@ -2571,6 +2961,7 @@ class FanqieGUI:
 
     def _on_all_volumes_changed(self):
         """用户切换了"合并所有卷"复选框，持久化并刷新。"""
+        logger.info("合并所有卷：%s。", "已开启" if self.all_volumes_var.get() else "已关闭")
         # 持久化
         idx = self.cmb_book.current()
         if idx >= 0 and self.books:
@@ -2711,7 +3102,7 @@ class FanqieGUI:
             except Exception as e:
                 if self._fetch_gen == gen:
                     self._after(0, self._on_platform_chapters_fetched,
-                                book_id, [], str(e), None, gen)
+                                book_id, [], str(e), gen)
             finally:
                 if page:
                     try:
@@ -2785,12 +3176,14 @@ class FanqieGUI:
             return  # 用户已切换作品，丢弃过期结果
 
         if error:
+            logger.error("获取待修改的章节列表失败：%s", error)
             self.lbl_last_publish.configure(
                 text=f"获取章节列表失败: {error}（重新选择作品可重试）",
                 foreground="red")
             self._refresh_preview()
             return
 
+        logger.info("已读取待修改作品的章节列表，共 %d 章。", len(chapters))
         self._platform_chapters_cache[self._chapter_cache_key(book_id)] = chapters
         # 「队列排到」按平台真状态算（队尾时刻 + 末章 + 排期倒挂）：这次抓
         # 回来的行带 display_status/timer_time/pos，算得出来。2026-10-31 改：
@@ -2954,6 +3347,7 @@ class FanqieGUI:
         return name
 
     def _on_login(self):
+        logger.info("请求登录或新建账号。")
         # 防止并发登录
         if self._login_in_progress:
             messagebox.showinfo("登录进行中", "先完成或取消当前登录，再开始新的登录。")
@@ -3138,6 +3532,7 @@ class FanqieGUI:
                 self._save_gui_state()
             self._refresh_account_list()
             self._refresh_auth_status()
+            self._reset_account_books()
             self._log(f"登录状态已保存。账号: {name}" if name else "登录状态已保存。")
             # 刷新共享浏览器以加载新的登录状态
             self.worker.submit(self._shared.refresh())
@@ -3199,14 +3594,17 @@ class FanqieGUI:
         if self._login_in_progress:
             # 登录期间刷新会 save_auth 写 AUTH_FILE，与登录保存的会话争用，
             # 可能让命名 auth 文件存入错账号。等登录结束再刷新。
-            messagebox.showinfo("登录进行中", "先完成或取消当前登录，再刷新作品列表。")
+            self._notify("info", "登录进行中", "先完成或取消当前登录，再刷新作品列表。")
             return
         # 防重入：多个入口可能近乎同时调度刷新（切账号 + 登录完成），
         # 避免并发任务竞争 self.books / 共享浏览器上下文
         if getattr(self, "_books_loading", False):
+            logger.info("作品列表正在刷新，本次不重复请求。")
             return
         self._books_loading = True
         self.btn_books.configure(state="disabled")
+        self.cmb_account.configure(state="disabled")
+        self.btn_login.configure(state="disabled")
         self._log("正在获取作品列表…")
 
         async def task():
@@ -3225,8 +3623,7 @@ class FanqieGUI:
                 # 判据换成「页面渲染完了」，而不是「等某条业务链接出现」：后者把
                 # 「这账号一本都没抓到」和「页面还没渲染完」混成同一件事，用户
                 # 就会被反复告知"系统繁忙"却永远出不来（GitHub issue #4）。
-                ready, state = await wait_book_list_ready(page)
-                books = await page.evaluate(BOOKS_JS)
+                books, ready, state = await read_book_list(page)
                 if not books:
                     # 空结果先取证再说：诊断 + 现场截图写进日志，下一个报同样
                     # 问题的人不用再靠猜。以前这两样都没有，只能问三轮。
@@ -3265,7 +3662,7 @@ class FanqieGUI:
 
         self.worker.submit(task())
 
-    def _shot(self, page, tag):
+    async def _shot(self, page, tag):
         """失败现场截图，落到 error_<tag>_<时间戳>.png（.gitignore 已排除）。
 
         以前没有任何失败截图：用户只能截自己那一屏 GUI，看不到浏览器里平台
@@ -3273,15 +3670,21 @@ class FanqieGUI:
         """
         try:
             path = SCRIPT_DIR / f"error_{tag}_{int(time.time())}.png"
-            page.screenshot(path=str(path))
+            # 2026-12-26：仅空列表走这里。同步返回路径会让调用方 await 字符串，
+            # 还会漏掉真正的截图，结果连原本的空列表诊断也看不到。
+            await page.screenshot(path=str(path), timeout=get_browser_timeout())
             return str(path)
         except Exception as e:
-            logger.debug(f"失败现场截图未保存: {e}")
+            logger.warning(f"失败现场截图未保存: {e}")
             return ""
 
     def _books_fetched(self, books, error, diag=""):
         self._books_loading = False
-        self.btn_books.configure(state="normal")
+        if not self.uploading:
+            self.btn_books.configure(state="normal")
+            self.cmb_account.configure(state="readonly")
+            self.btn_login.configure(state="normal")
+            self._update_guidance()
         if diag:
             self._log("—— 作品列表页取证 ——")
             for line in diag.split("\n"):
@@ -3319,7 +3722,7 @@ class FanqieGUI:
                 self._on_login()
             return
         if error:
-            self._log(f"获取失败: {error}")
+            logger.error("获取作品列表失败：%s", error)
             return
         self.books = books
         # 刷新作品列表: 清除全部缓存
@@ -3368,22 +3771,22 @@ class FanqieGUI:
             title="选择章节 MD 文件目录",
             initialdir=self.dir_var.get() or None)
         if not d:
+            logger.info("[本地扫描] 已取消选择章节文件夹。")
             return
         self.dir_var.set(d)
         self._schedule_config_save()
-        self._reload_chapters()
+        self._reload_chapters(refresh_platform=True)
 
     def _open_chapters_dir(self):
         """在系统文件管理器中打开当前章节文件夹。"""
         dir_path = self.dir_var.get()
         if not dir_path:
-            messagebox.showwarning("未选择章节文件夹", PICK_DIR_MSG)
+            self._notify("warning", "未选择章节文件夹", PICK_DIR_MSG)
             return
         p = Path(dir_path)
         if not p.is_dir():
-            messagebox.showwarning("目录不存在",
-                                   f"这个文件夹已经不在了：\n{dir_path}\n\n"
-                                   "请点「选择文件夹」重新指定。")
+            self._notify("warning", "目录不存在", f"这个文件夹已经不在了：\n{dir_path}\n\n"
+                         "请点「选择文件夹」重新指定。")
             return
         try:
             if sys.platform.startswith("win"):
@@ -3392,10 +3795,10 @@ class FanqieGUI:
                 subprocess.run(["open", str(p)], check=False)
             else:
                 subprocess.run(["xdg-open", str(p)], check=False)
+            logger.info("打开章节文件夹「%s」。", p.name)
         except Exception as e:
-            messagebox.showerror(
-                "打开目录失败",
-                f"{e}\n\n目录可能已被移动或删除。点「选择文件夹」重新指定。")
+            self._notify("error", "打开目录失败",
+                         f"{e}\n\n目录可能已被移动或删除。点「选择文件夹」重新指定。")
 
     def _on_filter_toggle(self):
         if self.filter_var.get():
@@ -3426,42 +3829,55 @@ class FanqieGUI:
         self._matched_edit = []
         self._show_progress_total(0)
 
-    def _reload_chapters(self):
+    def _reload_chapters(self, *, refresh_platform=False):
         """从磁盘重新扫描并解析章节文件。仅在目录变更/用户点刷新时调用。"""
         self._all_files = []
         self._all_parsed = []
         dir_path = self.dir_var.get()
-        if not dir_path.strip():
+        self._last_preview_log = None
+        def scan_failed(reason):
             self._clear_scan_result()
-            self._set_preview(PICK_DIR_MSG)
+            self._set_preview(reason)
+            logger.warning("[本地扫描] %s", reason)
+
+        if not dir_path.strip():
+            scan_failed(PICK_DIR_MSG)
             return
         p = Path(dir_path)
+        logger.info("[本地扫描] 正在读取「%s」及子文件夹。", p.name)
         if not p.is_dir():
-            self._clear_scan_result()
-            self._set_preview("这个文件夹不在了。点「选择文件夹」重新指定。")
+            scan_failed("这个文件夹不在了。点「选择文件夹」重新指定。")
             return
 
         try:
             self._all_files = get_md_files(p)
         except OSError as e:
-            self._clear_scan_result()
-            self._set_preview(f"无法读取目录: {e}")
+            scan_failed(f"无法读取目录: {e}")
             return
         if not self._all_files:
-            self._clear_scan_result()
-            self._set_preview("目录及子文件夹里没有 .md / .txt 文件。\n"
-                              "把章节文件放进来后点 ↻ 重新扫描，或换一个文件夹。")
+            scan_failed("目录及子文件夹里没有 .md / .txt 文件。\n"
+                        "把章节文件放进来后点 ↻ 重新扫描，或换一个文件夹。")
             return
 
         # 跳过扫描后变得无法读取的文件（云端离线占位/被删/无权限），并保持
         # _all_files 与 _all_parsed 一一对齐——否则解析在列表推导处抛 OSError，
         # 刷新整段中断且二者失配，后续按日期筛选会 IndexError。
+        found = len(self._all_files)
         self._all_files, self._all_parsed = parse_md_files(self._all_files)
         if not self._all_files:
-            self._clear_scan_result()
-            self._set_preview("目录里的文件都读不出来。\n"
-                              "常见原因：云盘文件还没下载到本地，或没有读取权限。")
+            scan_failed("目录里的文件都读不出来。\n"
+                        "常见原因：云盘文件还没下载到本地，或没有读取权限。")
             return
+        logger.info("[本地扫描] 读取完成，成功解析 %d/%d 个章节文件。", len(self._all_files), found)
+        # 手动重新扫描也要更新过滤所依赖的平台目录，不能把上次的失败一直留在预览里。
+        if (refresh_platform and not self.uploading and not self._login_in_progress
+                and self.mode_var.get() not in ("edit", "reschedule")
+                and self._needs_chapter_list()):
+            book_id = self._current_book_id()
+            if self._catalog_request is not None:
+                logger.info("[上传预览] 正在读取平台目录，读取完成后会更新筛选结果。")
+            elif book_id:
+                self._fetch_last_publish(book_id, suggest_date=False)
         self._apply_date_filter()
 
     def _apply_date_filter(self):
@@ -3476,6 +3892,7 @@ class FanqieGUI:
             # 换个入口跑就会差一章。晚于=含边界(>=)，早于=不含(<)。
             cutoff_ts = parse_time_spec(raw)
             if cutoff_ts is None:
+                logger.warning("按修改日期筛选失败，日期格式错误。")
                 self.lbl_filter_info.configure(
                     text="格式错误，应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM",
                     foreground="red")
@@ -3496,6 +3913,7 @@ class FanqieGUI:
                 if (mt.timestamp() >= cutoff_ts) == (op != "早于"):
                     kept.append(i)
             self.files = [self._all_files[i] for i in kept]
+            logger.info("按修改日期筛选：%s %s，保留 %d/%d 个文件。", op, raw, len(kept), total)
             self.parsed_chapters = [self._all_parsed[i] for i in kept]
             if not self.files:
                 self._word_counts = []
@@ -3604,6 +4022,46 @@ class FanqieGUI:
             warns.append(_perday_msg)
         return warns
 
+    def _creation_selection(self):
+        """预览、确认和实际上传使用同一批原始索引，保证文件、字数和分卷一一对应。"""
+        indices, active = self._filter_by_chapter_num(
+            list(range(len(self.parsed_chapters))), key=lambda i: self.parsed_chapters[i][0])
+        mode = self.mode_var.get()
+        skip = self.skip_existing_var.get()
+        autocont = mode == "schedule" and self.autocont_var.get()
+        note = ""
+        plan = None
+        catalog = None
+        if indices and (skip or autocont):
+            if not self._current_book_id():
+                raise ValueError(PICK_BOOK_MSG)
+            catalog = self._creation_catalog()
+            if catalog is None:
+                if self._catalog_request is not None:
+                    raise ValueError("正在读取平台章节，请稍候。")
+                raise ValueError(self._catalog_error + " " + CATALOG_RETRY)
+            catalog.require_for_upload(scheduled=mode == "schedule")
+            if skip:
+                indices, note = filter_existing_chapters(
+                    catalog, self.parsed_chapters, indices=indices, is_draft=mode == "draft")
+                active = True
+                if not indices:
+                    return [], active, note, None, catalog
+            if autocont:
+                plan = self._autocont_plan(catalog.items, [self.parsed_chapters[i] for i in indices])
+                keep = plan[0]
+                indices = [i for i in indices if str(self.parsed_chapters[i][0]).isdigit()
+                           and int(self.parsed_chapters[i][0]) in keep]
+                active = True
+        # 自动接续即使没勾「跳过已有章节」也依赖预览时的目录，首章写入前同样要复核。
+        return indices, active, note, plan, catalog
+
+    def _log_creation_preview(self, message, *, warning=False):
+        # 一次用户操作可能同时触发多个 Tk trace。相同预览只记录一次，不写正文。
+        if getattr(self, "_last_preview_log", None) != message:
+            self._last_preview_log = message
+            (logger.warning if warning else logger.info)("[上传预览] %s", message)
+
     def _refresh_preview(self):
         """仅重新计算排期和刷新预览文本，不重新读取文件。"""
         self._update_guidance()
@@ -3628,42 +4086,28 @@ class FanqieGUI:
             self._refresh_edit_preview()
             return
 
-        # 按章节序号筛选
-        all_indices = list(range(len(self.parsed_chapters)))
-        kept_indices, filter_active = self._filter_by_chapter_num(
-            all_indices, key=lambda i: self.parsed_chapters[i][0])
+        try:
+            kept_indices, filter_active, skip_note, plan, _ = self._creation_selection()
+        except ValueError as exc:
+            if mode in ("publish", "draft", "schedule"):
+                # 目录读取中或顺序检查未通过时，仍保留本地待导入清单，
+                # 由 _render_local_import_preview 在列表上方标明原因。
+                self._render_local_import_preview()
+                return
+            self._show_progress_total(0)
+            self._set_preview(str(exc))
+            self._log_creation_preview(str(exc), warning=self._catalog_request is None)
+            return
         kept_set = set(kept_indices)
-
         kept_count = len(kept_set)
-
-        # 自动接续: 预览必须跟真正发出去的一致。这段计算原来只在 _on_upload 里跑，
-        # 于是勾上之后预览显示的是「按你手填的日期排的全部本地章」，而实际发的是
-        # 另一批章、另一个日期——所见非所得，用户只能靠确认框里那个数字兜底。
-        autocont_start = None
-        autocont_tail = None
-        autocont_wait = False
-        if mode == "schedule" and self.autocont_var.get():
-            _idx = self.cmb_book.current()
-            _bid = self.books[_idx]["bookId"] if _idx >= 0 and self.books else None
-            _cached = (self._platform_chapters_cache.get(self._chapter_cache_key(_bid))
-                       if _bid else None)
-            if _cached:
-                try:
-                    _keep, autocont_start, _gaps, autocont_tail, _qs = self._autocont_plan(
-                        _cached, self.parsed_chapters)
-                except Exception:
-                    _keep, autocont_start, autocont_tail = None, None, None
-                if _keep is not None:
-                    kept_set = {
-                        i for i in kept_set
-                        if self.parsed_chapters[i][0] is not None
-                        and str(self.parsed_chapters[i][0]).isdigit()
-                        and int(self.parsed_chapters[i][0]) in _keep
-                    }
-                    kept_count = len(kept_set)
-                    filter_active = True
-            else:
-                autocont_wait = True
+        self._log_creation_preview(
+            f"{MODE_LABELS[mode]}，本次选中 {kept_count}/{len(self.files)} 章。{skip_note}")
+        if not kept_count and skip_note and not plan:
+            self._show_progress_total(0)
+            self._set_preview(ALL_EXISTING + "\n" + skip_note)
+            return
+        autocont_start = plan[1] if plan else None
+        autocont_tail = plan[3] if plan else None
 
         # 计算排期（仅筛选后的章节）
         schedule = None
@@ -3724,7 +4168,7 @@ class FanqieGUI:
                     skip_no_num += 1
                 else:
                     skip_filter += 1
-        if skip_no_num or skip_filter:
+        if (skip_no_num or skip_filter) and not skip_note:
             parts = []
             if skip_no_num:
                 parts.append(f"{skip_no_num} 无章节号")
@@ -3739,9 +4183,9 @@ class FanqieGUI:
         summary = f"总计: {count_str} 章, {display_words} 字 | 模式: {MODE_LABELS[mode]}"
         if distinct_vols:
             summary += f" | 自动分卷: {len(distinct_vols)} 卷"
-        if autocont_wait:
-            summary += " | 自动接续: 正在读平台队列，稍候"
-        elif autocont_start:
+        if skip_note:
+            summary += "\n" + skip_note
+        if autocont_start:
             summary += " | 自动接续: 只发平台还没有的章"
         if schedule:
             # 自动接续会先填满队尾那天剩下的槽位，首天章数不再等于每天章数，
@@ -3756,6 +4200,50 @@ class FanqieGUI:
 
         self._set_preview(summary + "\n" + "-" * 60 + "\n" + "\n".join(lines))
         self._show_progress_total(kept_count)
+
+    def _render_local_import_preview(self):
+        """渲染本地待导入章节预览，平台目录仅用于过滤已有章，不抢占预览区。"""
+        if not self.files or not self.parsed_chapters:
+            return
+        # 正在读目录时显示本地原清单；不能把“还没读完”当成平台零章或空预览。
+        if self.skip_existing_var.get() and self._catalog_request is not None:
+            kept_indices = list(range(len(self.parsed_chapters)))
+            skip_note = "平台目录读取中，暂未过滤已有章节。"
+            plan = None
+        else:
+            try:
+                kept_indices, _filter_active, skip_note, plan, _catalog = self._creation_selection()
+            except ValueError as exc:
+                # 目录读取中、未核实或顺序检查未通过时，仍展示本地清单并在
+                # 顶端写明原因；不能把它伪装成“0 章待导入”或放行发布。
+                if self.skip_existing_var.get():
+                    kept_indices = list(range(len(self.parsed_chapters)))
+                    if self._creation_catalog() is None:
+                        skip_note = "平台目录尚未核实，当前显示本地原始章节；上传前会要求重新读取。"
+                    else:
+                        skip_note = f"上传顺序检查未通过：{exc}"
+                    plan = None
+                else:
+                    self._set_preview(str(exc))
+                    self._show_progress_total(0)
+                    return
+        kept = set(kept_indices)
+        lines = []
+        for i, (num, title, content) in enumerate(self.parsed_chapters):
+            if i not in kept:
+                continue
+            wc = self._word_counts[i] if i < len(self._word_counts) else len(strip_md_formatting(content))
+            number = f"第{num}章" if num else "无章号"
+            lines.append(f"  {len(lines) + 1:3d}. {number} {title}  ({wc}字)")
+        summary = f"待导入预览：{len(kept)}/{len(self.files)} 章"
+        if skip_note:
+            summary += "\n" + skip_note
+        if plan:
+            summary += "\n自动接续：只发平台还没有的章"
+        if not kept:
+            lines.append("  当前筛选下没有待导入章节。")
+        self._set_preview(summary + "\n" + "-" * 60 + "\n" + "\n".join(lines))
+        self._show_progress_total(len(kept))
 
     @staticmethod
     def _preview_notes(items: list[tuple], mode: str = "schedule") -> list[str]:
@@ -4032,7 +4520,9 @@ class FanqieGUI:
         if self._auto_run:
             logger.info(f"[定时] {title}：{msg}（自动继续）")
             return True
-        return messagebox.askyesno(title, msg)
+        accepted = messagebox.askyesno(title, msg)
+        logger.info("%s：%s", title, "已确认" if accepted else "已取消")
+        return accepted
 
     def _begin_task(self, count, label=""):
         """任务开始前的统一开场：锁 UI、重置进度条、接日志，返回章节间延时。
@@ -4044,7 +4534,6 @@ class FanqieGUI:
         会自动切到日志页——没有分隔的话，开机那些「正在获取作品列表…」
         正好排在本次任务的行前面，看起来就像是上传触发的。
         """
-        self._install_log_handler()
         bar = "─" * 46
         self._log(bar)
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -4076,11 +4565,10 @@ class FanqieGUI:
             self.cmb_volume.pack(side="left", padx=2, pady=4)
 
     def _notify(self, level, title, msg):
-        """提示对话框。定时模式下用日志替代弹窗。level: info/warning/error。"""
+        """弹窗也记入日志，避免关闭对话框后丢掉失败原因。"""
+        logfn = {"error": logger.error, "warning": logger.warning}.get(level, logger.info)
+        logfn("%s%s：%s", "[定时] " if self._auto_run else "", title, msg)
         if self._auto_run:
-            logfn = {"error": logger.error,
-                     "warning": logger.warning}.get(level, logger.info)
-            logfn(f"[定时] {title}：{msg}")
             return
         {"info": messagebox.showinfo,
          "warning": messagebox.showwarning,
@@ -4113,13 +4601,15 @@ class FanqieGUI:
             issues.append("尚未选择作品")
         mode = self.mode_var.get()
         if self._needs_chapter_list():
-            # 修改/排期/续排都依赖平台章节列表是否已加载完成。到点执行时缓存
-            # 为空，_on_upload 只会发起抓取并 return，这次定时就白等了
-            ck = self._chapter_cache_key(self.books[idx]["bookId"]) if has_book else None
-            if not (ck and ck in self._platform_chapters_cache):
+            if not self._ensure_platform_chapters():
                 issues.append("平台章节列表尚未加载完成（请等待加载或重选作品）")
             elif mode == "edit" and not self._matched_edit:
                 issues.append("没有匹配到可修改的章节")
+            elif mode not in ("edit", "reschedule"):
+                try:
+                    self._creation_selection()
+                except ValueError as exc:
+                    issues.append(str(exc))
         if mode not in ("edit", "reschedule") and not self.files:
             # 上传类模式需要本地章节文件
             issues.append("尚未选择章节文件夹或无可用章节")
@@ -4203,6 +4693,7 @@ class FanqieGUI:
         self._save_config()
 
     def _stop_timer(self, triggered=False):
+        logger.info("[定时] %s", "已到执行时间。" if triggered else "已取消定时。")
         self.timer_enabled = False
         if not triggered:
             self._confirmed_daily = None
@@ -4291,10 +4782,6 @@ class FanqieGUI:
         if self._confirmed_daily:
             self._trigger_daily_loop_run()
             return
-        # 先装好日志面板 handler，确保无人值守时的诊断信息（含校验失败原因）可见。
-        # 任务真正启动后由 _on_upload/_upload_done 接管 handler 生命周期；
-        # 若同步阶段就失败未启动任务，则在下方 finally 中撤回。
-        self._install_log_handler()
         logger.info(f"[定时] 到达执行时间，自动开始（模式={self.mode_var.get()}）。")
         self._auto_run = True
         self._auto_run_pending = True
@@ -4308,7 +4795,6 @@ class FanqieGUI:
                 self.lbl_timer_status.configure(
                     text="⚠️ 已触发但未启动（见日志）", foreground="red")
                 logger.info("[定时] 本次未启动任务（请检查上方日志中的原因）。")
-                self._remove_log_handler()
 
     def _trigger_daily_loop_run(self):
         """未签约作品每日循环定时发布：自动查平台末章，立即发布后续 N 章并预约明日同一时刻。"""
@@ -4406,6 +4892,7 @@ class FanqieGUI:
 
     def _on_upload(self):
         if self.uploading:
+            logger.info("已请求停止当前任务，正在等待安全中止。")
             # 正在上传中 -> 请求取消
             self._cancel_requested = True
             self._set_upload_btn(state="disabled", text="正在停止…")
@@ -4445,73 +4932,29 @@ class FanqieGUI:
 
         use_ai = self.use_ai_var.get()
 
-        # 复制数据避免主线程修改
-        # 自动接续队列（仅定时发布）：范围和起始日期都由平台队列决定，
-        # 不用手填。需要平台章节数据——用「修改内容/修改排期」那套缓存，
-        # 没有就提示先刷新，避免在这里再开一次浏览器。
-        autocont = (mode == "schedule" and getattr(self, "autocont_var", None)
-                    and self.autocont_var.get())
-        autocont_start = None
-        autocont_tail = None
-        autocont_qs = None
-        # 自动接续筛出的子集只放局部变量，**绝不写回 self.***：用户在下面的确认框
-        # 点「否」（或在「起始日期已过去」提醒里取消）时，若 self.parsed_chapters
-        # 已被裁剪，预览就永久只剩那几章 —— 下次哪怕没勾自动接续也只发这几章，
-        # 而 total_before_filter 也跟着变小，界面上看不出任何异常。
-        autocont_subset = None
-        if autocont:
-            cached = self._platform_chapters_cache.get(
-                self._chapter_cache_key(book_id))
-            if not cached:
-                # 不再叫用户去别的模式暿缓存（那是让人替工具跑腿）——直接发起抓取。
-                # 原先担心「在这里再开一次浏览器」，但上传下一步本来就要开。
-                self._ensure_platform_chapters()
-                self._notify(
-                    "info", "正在获取平台章节",
-                    "「自动接续队列」要先知道平台排到哪天了。\n"
-                    "已开始获取，等它跑完再点一次「开始上传」即可。")
-                return
-            keep, autocont_start, gaps, autocont_tail, autocont_qs = self._autocont_plan(
-                cached, self.parsed_chapters)
-            if not keep:
-                self._notify("info", "没有可接续的章节",
-                             "本地章节都已经在平台上了。\n\n"
-                             "写好新章节放进章节文件夹，点目录旁的「↻」重新扫描后再试。")
-                return
-            parsed_new, files_new = [], []
-            for p_, f_ in zip(self.parsed_chapters, self.files):
-                try:
-                    n = int(p_[0]) if p_[0] is not None else None
-                except (TypeError, ValueError):
-                    n = None
-                if n in keep:
-                    parsed_new.append(p_)
-                    files_new.append(f_)
-            autocont_subset = (parsed_new, files_new)
-            if gaps:
-                logger.warning(
-                    f"平台中段还缺 {len(gaps)} 章（如 第"
-                    + "、第".join(str(n) for n in gaps[:5])
-                    + "章…）——这些不能靠发布补回原位，"
-                    + f"请用底部的「{BTN_REMAP}」")
-
-        # 按章节序号筛选
-        if autocont_subset is not None:
-            parsed, files = list(autocont_subset[0]), list(autocont_subset[1])
-        else:
-            parsed = list(self.parsed_chapters)
-            files = list(self.files)
-        total_before_filter = len(parsed)
-        all_indices = list(range(len(parsed)))
-        kept_indices, filter_active = self._filter_by_chapter_num(
-            all_indices, key=lambda i: parsed[i][0])
-        parsed = [parsed[i] for i in kept_indices]
-        files = [files[i] for i in kept_indices]
-        if not parsed:
-            self._notify("warning", "筛选后没有章节",
-                         "当前筛选条件把所有章节都排除了。\n"
-                         "放宽「按章节号筛选」或「按修改日期筛选」后再试。")
+        try:
+            kept_indices, filter_active, skip_note, plan, catalog = self._creation_selection()
+        except ValueError as exc:
+            self._notify("warning", "暂时无法确定要上传的章节", str(exc))
             return
+        total_before_filter = len(self.parsed_chapters)
+        parsed = [self.parsed_chapters[i] for i in kept_indices]
+        files = [self.files[i] for i in kept_indices]
+        if not parsed:
+            if skip_note and not plan:
+                self._notify("info", "无需上传", ALL_EXISTING + "\n" + skip_note)
+            elif plan:
+                self._notify("info", "没有可接续的章节", "请检查本地章节和排到的天数。")
+            else:
+                self._notify("warning", "筛选后没有章节",
+                             "放宽「按章节号筛选」或「按修改日期筛选」后再试。")
+            return
+
+        autocont_start = None
+        if plan:
+            _, autocont_start, gaps, autocont_tail, autocont_qs = plan
+            if gaps:
+                logger.warning(f"平台中段还缺 {len(gaps)} 章，请用「{BTN_REMAP}」核对。")
 
         # 定时发布参数
         schedule = None
@@ -4560,6 +5003,8 @@ class FanqieGUI:
         count_str = (f"{count}/{total_before_filter} 章（已筛选）"
                      if filter_active else f"{count} 章")
         msg = f"即将上传 {count_str} 到「{book_name}」\n模式: {MODE_LABELS[mode]}"
+        if skip_note:
+            msg += "\n" + skip_note
         if schedule:
             msg += f"\n排期: {schedule[0][0]} ~ {schedule[-1][0]}"
         if not self._ask_yes_no("确认上传", msg):
@@ -4575,6 +5020,8 @@ class FanqieGUI:
 
         # 开始
         delay = self._begin_task(count, MODE_LABELS[mode])
+        if skip_note:
+            logger.info(skip_note)
 
         # 无头开关在主线程读取（Tk 变量不能在事件循环线程里取）
         hl = self.headless_var.get()
@@ -4586,9 +5033,10 @@ class FanqieGUI:
                     browser, context = await create_context(p, headless=hl)
                     page = await context.new_page()
 
-                    await page.goto(url)
                     try:
-                        await wait_for_editor_ready(page)
+                        if catalog is None:
+                            await page.goto(url)
+                            await wait_for_editor_ready(page)
                     except Exception as e:
                         # 不止 PWTimeout：页面被关/evaluate 失败等非超时错误若逃出，
                         # 会在浏览器未 close 时直达 pw.stop（无超时保护），浏览器
@@ -4610,7 +5058,8 @@ class FanqieGUI:
                         progress_cb=lambda done, tot: self._after(
                             0, self._update_progress, done, tot),
                         err_tag_fn=lambda i: f"gui_{i}",
-                        target_volumes=target_volumes, directory_chapters=directory_chapters)
+                        target_volumes=target_volumes, directory_chapters=directory_chapters,
+                        expected_catalog=catalog)
 
                     await save_auth(context)
                     await close_browser_safely(browser)
@@ -4643,7 +5092,6 @@ class FanqieGUI:
         # 用户不能叫"失败 3269 章"：他自己按的停止键。
         cancelled = self._cancel_requested
         self._auto_run_pending = False
-        self._remove_log_handler()
         # 先清缓存再切换上传状态，使 _set_uploading 在缓存为空时正确禁用按钮
         self._invalidate_caches("chapters")
         self._set_uploading(False)
@@ -4654,7 +5102,7 @@ class FanqieGUI:
         #                又得先抓一遍；
         #   新建类   —— 要「队列排到哪天」。刚把队列往后推了一截，不重取的话
         #                标签和起始日期还停在推之前，下一批照它填就插队了。
-        if self._needs_chapter_list():
+        if self._needs_chapter_list() and self.mode_var.get() in ("edit", "reschedule"):
             self._fetch_platform_chapters_for_edit()
         else:
             _idx = self.cmb_book.current()
@@ -4990,6 +5438,7 @@ class FanqieGUI:
         """
         hl = self.headless_var.get()
         self._set_uploading(True, cancellable=False, show_log=False)
+        logger.info("正在读取作品 %s 的章节状态。", book_id)
         self._set_preview("正在抓取平台章节状态…")
 
         async def task():
@@ -5140,8 +5589,6 @@ class FanqieGUI:
         之前保存取消态到 _last_tool_cancelled 与结果字典，防止取消信号被提前重置。
         """
         self._last_tool_cancelled = False
-        if show_log:
-            self._install_log_handler()
         self._set_uploading(True, cancellable=cancellable, show_log=show_log)
 
         async def task():
@@ -5149,21 +5596,18 @@ class FanqieGUI:
             try:
                 result = await coro_factory()
             except Exception as e:
-                logger.error("操作失败: " + str(e))
-                err = str(e)
-            self._after(0, self._tool_done, result, err, done_cb, show_log)
+                err = str(e) or type(e).__name__
+            self._after(0, self._tool_done, result, err, done_cb)
 
         self.worker.submit(task())
 
-    def _tool_done(self, result, err, done_cb, remove_log=False):
+    def _tool_done(self, result, err, done_cb):
         # 必须在 _set_uploading(False) 重置 _cancel_requested 之前保存取消态
         was_cancelled = bool(self._cancel_requested)
         self._last_tool_cancelled = was_cancelled
         if isinstance(result, dict) and was_cancelled:
             result["cancelled"] = True
         self._set_uploading(False)
-        if remove_log:
-            self._remove_log_handler()
         if err:
             self._notify("error", "操作失败", err)
         elif done_cb:
@@ -5175,6 +5619,7 @@ class FanqieGUI:
         勾上的同时就去取平台章节：这个功能本就要知道「队列排到哪天」，
         等到用户点了「开始上传」才发现没数据，就只能把人挡回去。
         """
+        logger.info("接着上次往后排：%s。", "已开启" if self.autocont_var.get() else "已关闭")
         self._sync_autocont_state()
         if self.autocont_var.get():
             self._ensure_platform_chapters()
@@ -5189,8 +5634,10 @@ class FanqieGUI:
         点「开始上传」又抓一次（章节表），用户被要求再点一次。
         """
         mode = self.mode_var.get()
-        return mode in ("edit", "reschedule") or (
-            mode == "schedule" and bool(self.autocont_var.get()))
+        skip = getattr(self, "skip_existing_var", None)
+        return (mode in ("edit", "reschedule") or
+                (mode == "schedule" and bool(self.autocont_var.get())) or
+                (skip is not None and skip.get() is True))
 
     def _ensure_platform_chapters(self):
         """平台章节缓存没有就发起一次抓取；已有则 no-op。
@@ -5199,6 +5646,12 @@ class FanqieGUI:
         """
         idx = self.cmb_book.current()
         if idx < 0 or not self.books:
+            return False
+        if self.mode_var.get() not in ("edit", "reschedule"):
+            if self._creation_catalog() is not None:
+                return True
+            if self._catalog_request is None:
+                self._fetch_last_publish(self.books[idx]["bookId"], suggest_date=False)
             return False
         ck = self._chapter_cache_key(self.books[idx]["bookId"])
         if ck and ck in self._platform_chapters_cache:
@@ -5221,7 +5674,7 @@ class FanqieGUI:
         except tk.TclError:
             pass
 
-    def _autocont_plan(self, cached, parsed):
+    def _autocont_plan(self, items, parsed):
         """自动接续: 返回 (要发的章号集合, 起始日期, 中段缺口, 队尾时刻, 队列摘要)。
 
         第四项（队尾时刻）才是排期的真正起点——第一章排在几点由它算；
@@ -5234,15 +5687,9 @@ class FanqieGUI:
         章，中段缺口靠"发上去"补不回原位（新建只能追加到书尾），那是
         「章节重排」的活，这里只提醒不碰。
 
-        队列状态（哪些章还占着坑位、各占哪个时刻）由核心里那一份判据算
-        （rows_to_items + queue_tail_dt）—— 这里不再自己转一份：两份判据
-        早晚会漂，漂了就出现「标签说排到 9 月底、续排却从明天接着排」。
+        直接使用全书接口的原始位置和时刻，避免复用修改模式的单卷结果。
         """
         tool = self._load_tool("keep_ahead")
-        # 缓存里的章节来自 extract_chapters_from_page（接口那条路带
-        # display_status/timer_time/pos；DOM 兜底那条路只有中文状态和
-        # 日期时间），转换规则只有一份：rows_to_items。
-        items = rows_to_items(cached)
         num2path = {}
         for num, _t, _c in parsed:
             if num is None:
@@ -5274,6 +5721,7 @@ class FanqieGUI:
     # --- 清空草稿箱 ---------------------------------------------------------
     def _on_tool_clean_drafts(self):
         """先做安全检查（草稿内容本地有没有），确认后再删。删除不可恢复。"""
+        logger.info("清空草稿箱：开始检查。")
         book_id = self._tool_precheck()
         if not book_id:
             return
@@ -5344,6 +5792,7 @@ class FanqieGUI:
 
     def _on_tool_create_volumes(self):
         """弹窗读取本地子文件夹分卷名，支持编辑后只补第一个缺卷。"""
+        logger.info("打开新建分卷窗口。")
         book_id = self._tool_precheck()
         if not book_id:
             return
@@ -5396,6 +5845,7 @@ class FanqieGUI:
                 self._set_preview("\n".join([title, "=" * 60, *lines]))
                 self._notify("info", title, "\n".join(lines[1:]))
 
+            logger.info("新建分卷：%s，核对 %d 个分卷名。", "仅预览" if dry_run else "确认新建", len(names))
             self._set_preview("正在读取/新建分卷…")
             self._run_tool_task(job, done_cb)
 
@@ -5404,198 +5854,74 @@ class FanqieGUI:
         ttk.Button(btns, text="新建首个缺卷", command=lambda: _run_create(False)).pack(side="right", padx=(0, 6))
 
     def _on_tool_delete_chapters(self):
-        """弹窗输入章节号范围（如 96-188），先预览再二次确认后倒序批量删除。"""
+        """先只读拉取目录；未选中任何条目时不会发起删除预检。"""
         book_id = self._tool_precheck()
-        if not book_id:
+        if book_id:
+            self._fetch_last_publish(book_id, show_list=True, delete=True, suggest_date=False)
+
+    def _preview_delete_chapters(self, catalog, selected):
+        from fanqie_ext import run_delete_chapters_session
+
+        book_id = self._current_book_id()
+        if (not selected or catalog.snapshot is None or catalog.book_id != str(book_id)
+                or self.uploading or self._login_in_progress):
+            self._notify("warning", "无法核对待删章节", "请等当前任务完成后重新选择章节。")
             return
-        from fanqie_ext import (
-            build_delete_volume_options, deletion_summary,
-            run_delete_chapters_session,
-            run_fetch_volumes_session,
-        )
+        book_name = self._book_name(book_id)
+        logger.info("[批量删章] 正在核对「%s」的 %d 章及首章删除权限。", book_name, len(selected))
+        gen = self._fetch_gen
+        options = dict(item_ids=set(selected), expected_snapshot=catalog.snapshot,
+                       headless=self.headless_var.get())
 
-        dlg = tk.Toplevel(self.root)
-        dlg.title("批量删除章节")
-        dlg.transient(self.root)
-        dlg.grab_set()
-        dlg.resizable(False, False)
+        async def survey():
+            return await run_delete_chapters_session(book_id, dry_run=True, **options)
 
-        frm = ttk.Frame(dlg, padding=14)
-        frm.pack(fill="both", expand=True)
-
-        ttk.Label(frm, text="要删除的章节号范围（例如 96-188 连删，或 180,185-188）：").pack(anchor="w")
-        spec_var = tk.StringVar(value="")
-        ent_spec = ttk.Entry(frm, textvariable=spec_var, width=40)
-        ent_spec.pack(fill="x", pady=(4, 10))
-        ent_spec.focus_set()
-
-        ttk.Label(frm, text="限定分卷（下拉选择，避免手打错误）：").pack(anchor="w")
-        vol_row = ttk.Frame(frm)
-        vol_row.pack(fill="x", pady=(4, 10))
-
-        # 优先使用已缓存的平台分卷列表构造只读下拉选项
-        vol_options = build_delete_volume_options(self._volumes_cache.get(book_id))
-        vol_label_to_spec: dict[str, str | None] = dict(vol_options)
-        vol_var = tk.StringVar(value=vol_options[0][0])
-        cmb_del_vol = ttk.Combobox(
-            vol_row,
-            textvariable=vol_var,
-            values=[lbl for lbl, _ in vol_options],
-            state="readonly",
-            width=26,
-        )
-        cmb_del_vol.pack(side="left", fill="x", expand=True)
-
-        def _refresh_del_vols():
-            btn_load_vol.configure(state="disabled", text="读取中…")
-            hl_now = self.headless_var.get()
-
-            async def _fetch():
-                return await run_fetch_volumes_session(book_id, headless=hl_now)
-
-            def _apply(vols_fetched):
-                if not dlg.winfo_exists():
-                    return
-                # 接口返回 volume_name，编辑和排期缓存需要 DOM 的 text/isActive，不能混写。
-                new_opts = build_delete_volume_options(vols_fetched)
-                vol_label_to_spec.clear()
-                vol_label_to_spec.update(dict(new_opts))
-                cmb_del_vol["values"] = [lbl for lbl, _ in new_opts]
-                if vol_var.get() not in vol_label_to_spec:
-                    vol_var.set("")
-                btn_load_vol.configure(state="normal", text="↻ 读取分卷")
-
-            async def _task():
-                res_v, err_v = None, None
-                try:
-                    res_v = await _fetch()
-                except Exception as e:
-                    err_v = str(e)
-                def _finish():
-                    if not dlg.winfo_exists():
-                        return
-                    if err_v:
-                        btn_load_vol.configure(state="normal", text="↻ 读取分卷")
-                        messagebox.showwarning("读取分卷失败", err_v, parent=dlg)
-                    else:
-                        _apply(res_v)
-                self._after(0, _finish)
-
-            self.worker.submit(_task())
-
-        btn_load_vol = ttk.Button(vol_row, text="↻ 读取分卷", command=_refresh_del_vols)
-        btn_load_vol.pack(side="right", padx=(6, 0))
-        self._attach_tooltip(btn_load_vol, "从番茄后台实时拉取该作品的全部分卷列表")
-
-        ttk.Label(
-            frm,
-            text="说明：会先拉取平台章节列表预览，再由你二次确认。\n确认后按章号从大到小倒序删除，删除后不可恢复。",
-            foreground=CLR_INK_SOFT
-        ).pack(anchor="w", pady=(0, 10))
-
-        btns = ttk.Frame(frm)
-        btns.pack(fill="x")
-
-        def _start_survey():
-            spec = spec_var.get().strip()
-            selected_label = vol_var.get()
-            if selected_label not in vol_label_to_spec:
-                messagebox.showwarning("请重新选择分卷", "原分卷已不在列表中，请重新选择删除范围。", parent=dlg)
+        def after_survey(res):
+            matched = res["matched"]
+            if res.get("preflight_error") or not matched:
+                reason = res.get("preflight_error") or "没有可删除的章节。"
+                self._set_preview(reason)
+                self._notify("warning", "无法确认删除权限", reason)
                 return
-            vol = vol_label_to_spec[selected_label]
-            if not parse_chapter_spec(spec):
-                messagebox.showwarning(
-                    "格式错误", "请输入有效的章节号范围，例如：96-188 或 180,185-188", parent=dlg)
+            if gen != self._fetch_gen or self._current_book_id() != book_id:
+                self._notify("warning", "作品已切换", "请重新选择要删除的章节。")
                 return
-            dlg.destroy()
-            hl = self.headless_var.get()
 
-            async def survey():
+            lines = [f"「{book_name}」待删 {len(matched)} 章（按全书位置倒序）"]
+            lines.extend(delete_target_label(ch) for ch in matched)
+            logger.info("[批量删章] %s", lines[0])
+            self._set_preview("\n".join(lines))
+            # 删除必须由本人明确确认，不能走定时任务自动放行的 _ask_yes_no。
+            if not messagebox.askyesno(
+                    "确认批量删除章节", delete_confirmation(book_name, matched, res["total_fetched"]),
+                    default=messagebox.NO, icon=messagebox.WARNING, parent=self.root):
+                self._set_preview("已取消删除。\n" + "\n".join(lines))
+                logger.info("[批量删章] 已取消，没有提交删除。")
+                return
+            if self.uploading or gen != self._fetch_gen or self._current_book_id() != book_id:
+                self._notify("warning", "操作状态已变化", "请重新选择要删除的章节。")
+                return
+
+            async def run_del():
                 return await run_delete_chapters_session(
-                    book_id, spec, volume_name=vol, dry_run=True, headless=hl)
+                    book_id, confirmed_items=matched, dry_run=False, **options,
+                    cancel_check=lambda: self._cancel_requested,
+                    progress_cb=lambda done, tot: self._after(0, self._update_progress, done, tot))
 
-            def after_survey(res):
-                matched = res.get("matched") or []
-                total_fetched = res.get("total_fetched", 0)
-                seen_vols = res.get("seen_volumes") or []
-                if not matched:
-                    vol_hint = ("、".join(seen_vols) if seen_vols else "无")
-                    detail = (
-                        f"批量删章预览：范围 {spec}"
-                        + (f"（限定分卷: {selected_label}）" if vol else "")
-                        + f" 未匹配到任何平台章节。\n"
-                        f"平台共拉取到 {total_fetched} 章；当前有章节的分卷：{vol_hint}"
-                    )
-                    self._set_preview(detail)
-                    self._notify("info", "未匹配到章节", detail)
-                    return
+            def after_del(out):
+                self._finish_delete_chapters(book_id, out)
 
-                if res.get("preflight_error"):
-                    self._set_preview(f"匹配到 {len(matched)} 章，预检未通过。\n" + res["preflight_error"])
-                    self._notify("warning", "无法确认删除权限", res["preflight_error"])
-                    return
+            logger.info("[批量删章] 已确认 %d 章，执行前再次核对目录。", len(matched))
+            self._invalidate_caches()
+            self._show_progress_total(len(matched))
+            self._run_tool_task(run_del, after_del, cancellable=True, show_log=True)
 
-                preview_lines = [
-                    f"批量删章预览（共 {len(matched)} 章，按倒序删除）",
-                    "=" * 60,
-                ]
-                for ch in matched[:25]:
-                    preview_lines.append(
-                        f"  - {ch['title']}  [卷: {ch['volume_name'] or '默认'}]")
-                if len(matched) > 25:
-                    preview_lines.append(
-                        f"  … 其余 {len(matched) - 25} 章略"
-                        f"（最小第{matched[-1]['chapter_num']}章 ~ 最大第{matched[0]['chapter_num']}章）")
-                self._set_preview("\n".join(preview_lines))
-
-                confirmed_items = list(matched)
-                confirmed_vol_id = res.get("target_volume_id")
-                vol_tip = (
-                    f"限定分卷：{res.get('target_volume_name')} (id={confirmed_vol_id})\n"
-                    if confirmed_vol_id else ""
-                )
-                confirm_msg = (
-                    f"即将按倒序删除以下 {len(confirmed_items)} 个章节：\n"
-                    "已检查首章删除按钮，其余章节将逐章核实。\n"
-                    f"{vol_tip}"
-                    f"范围：第 {confirmed_items[-1]['chapter_num']} 章 ～ 第 {confirmed_items[0]['chapter_num']} 章\n"
-                    f"首条：{confirmed_items[0]['title']}\n"
-                    f"末条：{confirmed_items[-1]['title']}\n\n"
-                    f"⚠ 删除不可恢复（且当月打卡字数不计入）！确定继续吗？"
-                )
-                if not self._ask_yes_no("确认批量删除章节", confirm_msg):
-                    return
-
-                async def run_del():
-                    return await run_delete_chapters_session(
-                        book_id, spec, volume_name=vol,
-                        confirmed_items=confirmed_items,
-                        confirmed_volume_id=confirmed_vol_id,
-                        dry_run=False,
-                        delay=1.2, headless=hl,
-                        cancel_check=lambda: self._cancel_requested,
-                        progress_cb=lambda done, tot: self._after(
-                            0, self._update_progress, done, tot))
-
-                def after_del(out):
-                    cancelled = bool(getattr(self, "_last_tool_cancelled", False)) or out.get("cancelled")
-                    status = "已取消" if cancelled else ("已中止" if out.get("stop_reason") else "已结束")
-                    warn = out.get("stop_reason") or out["failed"] or out["unconfirmed"]
-                    self._notify(
-                        "warning" if warn else "info",
-                        f"批量删章{status}",
-                        deletion_summary(out) + "\n详细记录见下方「运行日志」。")
-
-                self._run_tool_task(run_del, after_del, cancellable=True, show_log=True)
-
-            self._set_preview(f"正在查询平台章节（范围 {spec}）…")
-            self._run_tool_task(survey, after_survey)
-
-        ttk.Button(btns, text="取消", command=dlg.destroy).pack(side="right")
-        ttk.Button(btns, text="下一步：预览清单", command=_start_survey).pack(side="right", padx=(0, 6))
+        self._set_preview(f"正在核对「{book_name}」选中的 {len(selected)} 章及首章删除权限…")
+        self._run_tool_task(survey, after_survey)
 
     # --- 章节重排（复用 CLI，先预览再执行）----------------------------------
     def _on_tool_remap(self):
+        logger.info("打开章节重排选项。")
         opts = self._ask_remap_options()
         if opts is None:
             return
@@ -5908,6 +6234,7 @@ class FanqieGUI:
         step_rx = getattr(self._load_tool(name), "STEP_PROGRESS_RE", None)
 
         def run_cli(more, on_done):
+            logger.info("%s：%s。", title, "开始执行" if "--run" in more else "开始预览")
             def work():
                 buf = []
                 try:
@@ -5931,10 +6258,13 @@ class FanqieGUI:
                         buf.append(line)
                         self._after(0, self._on_tool_line, step_rx, line)
                     proc.wait()
+                    logger.info("%s：子进程结束，退出码 %s。", title, proc.returncode)
                     out = "".join(buf)
                     if timed_out:
+                        logger.error("%s：超过 6 小时仍未结束，已终止。", title)
                         out += "\n⚠ 超过 6 小时仍未结束，已终止。"
                 except Exception as e:
+                    logger.error("%s：启动失败，%s", title, e)
                     out = "".join(buf) + "\n启动失败: " + str(e)
                 self._after(0, on_done, out)
 
@@ -6135,6 +6465,7 @@ class FanqieGUI:
         # 并发读写 AUTH_FILE；定时器判"有没有任务在跑"看的也是 self.uploading。
         # 体检结果写在「章节预览」页，且不支持取消。
         # 抓平台状态这段与「修复排期」共用（_fetch_platform_items）。
+        logger.info("检查缺口：开始读取全书目录。")
         self._fetch_platform_items(
             book_id,
             lambda items, vols: self._after(
@@ -6148,6 +6479,7 @@ class FanqieGUI:
         if err:
             self._notify("error", "检查缺口失败", err)
             return
+        logger.info("检查缺口：已读取 %d 章，详情见章节预览。", len(items))
         self._render_audit(items, volumes, book_id)
 
     def _render_audit(self, items, volumes=None, book_id=None):
@@ -6348,6 +6680,7 @@ class FanqieGUI:
         if hasattr(self, "_config_save_after"):
             self.root.after_cancel(self._config_save_after)
             self._save_config()
+        logger.info("正在关闭程序。")
         self._remove_log_handler()
         # 关闭共享浏览器。超时给到 8s 覆盖正常的 pw.stop；若仍超时，主动
         # cancel 协程再 stop 事件循环，避免把 close 丢在半途（孤儿子进程/线程）

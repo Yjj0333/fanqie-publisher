@@ -8,13 +8,16 @@
 """
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fanqie_upload import (  # noqa: E402
-    filter_by_chapter_spec, parse_chapter_spec, compress_chapter_nums,
+    filter_by_chapter_spec, parse_chapter_spec, compress_chapter_nums, ChapterCatalog,
 )
+from fanqie_gui import FanqieGUI  # noqa: E402
 
 FAILED = []
 
@@ -107,7 +110,7 @@ print("== 自动接续必须读真实缓存字段（不是不存在的那两个�
 # 转一份、命令行转一份，两份判据早晚会漂，漂了就出现「标签说排到 9 月底、
 # 续排却从明天接着排」。这里守的就是「只有一份」。
 check("转换规则在核心里", "def rows_to_items(" in _FU)
-check("GUI 调用共用转换", "rows_to_items(cached)" in GUI)
+check("编辑模式沿用共用转换", "rows_to_items(chapters)" in GUI)
 check("从中文状态认状态码", '"待发布": DISPLAY_PENDING' in _FU)
 check("已发布的不占坑位", '"已发布": DISPLAY_PUBLISHED' in _FU)
 check("从 date/time 换算 timer_time",
@@ -116,10 +119,31 @@ check("GUI 不再自己转 items", '"display_status": MOVE_PENDING' not in GUI)
 check("GUI 不再默认 display_status",
       'c.get("display_status", 1)' not in GUI)
 check("GUI 不再默认 timer_time", 'c.get("timer_time", 0)' not in GUI)
-# 自动接续的筛选结果不许写回 self.*（用户点「否」会永久裁剪预览）
-check("自动接续只用局部子集", "autocont_subset" in GUI)
-check("不再写回 self.parsed_chapters",
-      "self.parsed_chapters, self.files = parsed_new" not in GUI)
+# 续排直接读全书原始接口数据。只剩某一卷的编辑缓存不能决定续排的起点。
+app = FanqieGUI.__new__(FanqieGUI)
+app._current_book_id = lambda: "book"
+app._filter_by_chapter_num = lambda items, key: (items, False)
+app.mode_var = Mock()
+app.mode_var.get.return_value = "schedule"
+app.perday_var = Mock()
+app.perday_var.get.return_value = 2
+app.autocont_var = Mock()
+app.autocont_var.get.return_value = True
+app.skip_existing_var = Mock()
+app.skip_existing_var.get.return_value = False
+app.parsed_chapters = [(str(n), f"标题{n}", "") for n in (1, 2, 3)]
+app.files = list("abc")
+before = list(app.parsed_chapters)
+tail = datetime(2031, 9, 30, 14, 30)
+app._catalog = ChapterCatalog("book", [
+    dict(item_id=str(n), volume_id=str(n), pos=n, title=f"第{n}章 标题{n}",
+         display_status=10, timer_time=int(tail.timestamp()) - (2 - n) * 3600)
+    for n in (1, 2)], [dict(volume_id=str(n), item_count=1) for n in (1, 2)])
+indices, _, _, plan, _ = app._creation_selection()
+check("接在第二卷实际队尾之后", indices == [2] and plan[3] == tail)
+app.autocont_var.get.return_value = False
+check("取消续排后能恢复全量预览", app._creation_selection()[0] == [0, 1, 2])
+check("不写回扫描结果", app.parsed_chapters == before and app.files == list("abc"))
 
 print()
 print("== 多卷位置公式只能有一份 ==")

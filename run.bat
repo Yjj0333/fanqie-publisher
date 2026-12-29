@@ -78,7 +78,7 @@ REM 探测必须是「真启动一次 headless 浏览器」，不能只查 chrom
 REM 新版 Playwright 把无头内核拆成了独立产物 chrome-headless-shell，只查有头
 REM chromium 会误判「已装好」而跳过安装，缺的那个就永远补不上——用户看到的是
 REM Executable doesn't exist at ...\chromium_headless_shell-1243\... 
-REM (rockbenben/fanqie-publisher#4)。真启动与内部产物名解耦，版本再变也对。
+REM （上游 issue #4）。真启动与内部产物名解耦，版本再变也对。
 %PYEXE% -c "import sys; from playwright.sync_api import sync_playwright; p=sync_playwright().start(); b=p.chromium.launch(headless=True); b.close(); p.stop()" >nul 2>nul
 if errorlevel 1 (
     if "%MODE%"=="hidden" (
